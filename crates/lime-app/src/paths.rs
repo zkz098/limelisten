@@ -331,7 +331,7 @@ pub const WHISPER_BUILDS: &[WhisperBuildMeta] = &[
         asset: "whisper-bin-x64.zip",
         size_bytes: 7_982_101,
         urls: &[
-            "https://gh-proxy.com/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-bin-x64.zip",
+            "https://v6.gh-proxy.org/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-bin-x64.zip",
             "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-bin-x64.zip",
         ],
     },
@@ -342,7 +342,7 @@ pub const WHISPER_BUILDS: &[WhisperBuildMeta] = &[
         asset: "whisper-blas-bin-x64.zip",
         size_bytes: 20_769_031,
         urls: &[
-            "https://gh-proxy.com/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-blas-bin-x64.zip",
+            "https://v6.gh-proxy.org/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-blas-bin-x64.zip",
             "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-blas-bin-x64.zip",
         ],
     },
@@ -353,7 +353,7 @@ pub const WHISPER_BUILDS: &[WhisperBuildMeta] = &[
         asset: "whisper-cublas-12.4.0-bin-x64.zip",
         size_bytes: 677_887_125,
         urls: &[
-            "https://gh-proxy.com/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-cublas-12.4.0-bin-x64.zip",
+            "https://v6.gh-proxy.org/https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-cublas-12.4.0-bin-x64.zip",
             "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-cublas-12.4.0-bin-x64.zip",
         ],
     },

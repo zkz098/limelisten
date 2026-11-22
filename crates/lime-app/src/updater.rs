@@ -19,12 +19,12 @@ const PINS_JSON: &str = include_str!("../sigilup-pins.json");
 
 const MANIFEST_URLS: &[&str] = &[
     "https://github.com/zkz098/limelisten/releases/latest/download/latest.hsig.json",
-    "https://gh-proxy.com/https://github.com/zkz098/limelisten/releases/latest/download/latest.hsig.json",
+    "https://v6.gh-proxy.org/https://github.com/zkz098/limelisten/releases/latest/download/latest.hsig.json",
 ];
 
 const ALLOWED_URL_PREFIXES: &[&str] = &[
     "https://github.com/zkz098/limelisten/releases/",
-    "https://gh-proxy.com/https://github.com/zkz098/limelisten/releases/",
+    "https://v6.gh-proxy.org/https://github.com/zkz098/limelisten/releases/",
 ];
 
 const EXPECTED_KIND: &str = "portable";
@@ -293,7 +293,7 @@ mod tests {
         assert!(
             evaluator
                 .url_policy
-                .validate("https://gh-proxy.com/https://github.com/zkz098/limelisten/releases/download/v0.1.5/a.zip")
+                .validate("https://v6.gh-proxy.org/https://github.com/zkz098/limelisten/releases/download/v0.1.5/a.zip")
                 .is_ok()
         );
         assert!(evaluator
