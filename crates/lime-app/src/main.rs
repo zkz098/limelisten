@@ -22,6 +22,7 @@ mod tts;
 mod tts_session;
 mod updater;
 mod window_fit;
+mod word_presets;
 mod word_read;
 
 slint::include_modules!();

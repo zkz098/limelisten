@@ -2,10 +2,24 @@
 
 use crate::tts::TtsController;
 use crate::tts_session::WordReadConfig;
-use crate::{paths, MainWindow, WordListEntry};
+use crate::{paths, word_presets, MainWindow, WordListEntry};
 use lime_tts::DEFAULT_VOICE_ID;
 use slint::{ComponentHandle as _, Model as _, ModelRc, VecModel};
+use std::cell::RefCell;
 use std::rc::Rc;
+
+struct ActivePreset {
+    label: String,
+    lines: Vec<String>,
+    group: usize,
+}
+
+fn clear_preset_ui(ui: &MainWindow, active: &Rc<RefCell<Option<ActivePreset>>>) {
+    *active.borrow_mut() = None;
+    ui.set_wr_preset_id("".into());
+    ui.set_wr_preset_group(0);
+    ui.set_wr_preset_total_groups(0);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedWord {
@@ -159,6 +173,7 @@ where
     F: Fn() -> Vec<String> + 'static,
 {
     let extract_cb = Rc::new(extract_subtitles);
+    let active_preset: Rc<RefCell<Option<ActivePreset>>> = Rc::new(RefCell::new(None));
 
     let ui_weak = ui.as_weak();
     ui.on_wr_parse_input(move || {
@@ -169,6 +184,7 @@ where
     });
 
     let ui_weak = ui.as_weak();
+    let preset_imp = active_preset.clone();
     ui.on_wr_import_file(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         let Some(path) = rfd::FileDialog::new()
@@ -179,6 +195,7 @@ where
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
+                clear_preset_ui(&ui, &preset_imp);
                 ui.set_wr_input_text(text.into());
                 let words = sync_parsed_entries(&ui);
                 ui.set_wr_current_index(-1);
@@ -190,6 +207,7 @@ where
 
     let ui_weak = ui.as_weak();
     let extract = extract_cb.clone();
+    let preset_ext = active_preset.clone();
     ui.on_wr_extract_from_subtitles(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         let words = extract();
@@ -197,6 +215,7 @@ where
             ui.set_status("当前字幕中没有可提取的英文单词".into());
             return;
         }
+        clear_preset_ui(&ui, &preset_ext);
         ui.set_wr_input_text(words.join("\n").into());
         let parsed = sync_parsed_entries(&ui);
         ui.set_wr_current_index(-1);
@@ -205,13 +224,83 @@ where
 
     let ui_weak = ui.as_weak();
     let ctrl_clear = ctrl.clone();
+    let preset_clr = active_preset.clone();
     ui.on_wr_clear_input(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         ctrl_clear.stop_read_list();
+        clear_preset_ui(&ui, &preset_clr);
         ui.set_wr_input_text("".into());
         ui.set_wr_entries(ModelRc::new(VecModel::default()));
         ui.set_wr_current_index(-1);
         ui.set_wr_live_status("".into());
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_pre = ctrl.clone();
+    let preset_sel = active_preset.clone();
+    ui.on_wr_select_preset(move |id| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let id_str = id.to_string();
+        let Some(meta) = word_presets::find_preset(&id_str) else {
+            return;
+        };
+        ctrl_pre.stop_read_list();
+        let lines = word_presets::load_preset_lines(&id_str);
+        let total_groups = word_presets::total_groups(lines.len());
+        let total_words = lines.len();
+        let group_text = word_presets::slice_group(&lines, 0);
+        *preset_sel.borrow_mut() = Some(ActivePreset {
+            label: meta.label.to_string(),
+            lines,
+            group: 0,
+        });
+        ui.set_wr_preset_id(id);
+        ui.set_wr_preset_group(0);
+        ui.set_wr_preset_total_groups(total_groups as i32);
+        ui.set_wr_input_text(group_text.into());
+        sync_parsed_entries(&ui);
+        ui.set_wr_current_index(-1);
+        ui.set_wr_live_status(
+            format!(
+                "已加载「{}」第 1/{} 组（词库共 {} 词，按词频排序）",
+                meta.label, total_groups, total_words
+            )
+            .into(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_grp = ctrl.clone();
+    let preset_grp = active_preset;
+    ui.on_wr_step_preset_group(move |delta| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let mut guard = preset_grp.borrow_mut();
+        let Some(ap) = guard.as_mut() else { return };
+        let total_groups = word_presets::total_groups(ap.lines.len());
+        if total_groups == 0 {
+            return;
+        }
+        let next =
+            (ap.group as isize + delta as isize).clamp(0, total_groups as isize - 1) as usize;
+        if next == ap.group {
+            return;
+        }
+        ctrl_grp.stop_read_list();
+        ap.group = next;
+        let group_text = word_presets::slice_group(&ap.lines, next);
+        ui.set_wr_preset_group(next as i32);
+        ui.set_wr_input_text(group_text.into());
+        sync_parsed_entries(&ui);
+        ui.set_wr_current_index(-1);
+        ui.set_wr_live_status(
+            format!(
+                "已切换至「{}」第 {}/{} 组",
+                ap.label,
+                next + 1,
+                total_groups
+            )
+            .into(),
+        );
     });
 
     wire_playback_callbacks(ui, ctrl);

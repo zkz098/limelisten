@@ -1,4 +1,4 @@
-import { ScrollView, TextEdit } from "std-widgets.slint";
+import { ListView, TextEdit } from "std-widgets.slint";
 import { Theme, Ri, WordListEntry } from "theme.slint";
 import { RiButton, RiIcon } from "components.slint";
 
@@ -13,6 +13,10 @@ export component WordReadView inherits Rectangle {
     in property <string> tts-voice-label: "";
     in property <bool> has-subtitles: false;
 
+    in property <string> preset-id: "";
+    in property <int> preset-group: 0;
+    in property <int> preset-total-groups: 0;
+
     in property <float> read-speed: 0.95;
     in property <int> repeat-count: 1;
     in property <bool> smart-pause: true;
@@ -25,6 +29,8 @@ export component WordReadView inherits Rectangle {
     callback import-file();
     callback extract-from-subtitles();
     callback clear-input();
+    callback select-preset(string);
+    callback step-preset-group(int);
     callback start-or-resume();
     callback pause-read();
     callback stop-read();
@@ -173,6 +179,74 @@ export component WordReadView inherits Rectangle {
                             font-size: 11px;
                             color: Theme.text-muted;
                             wrap: word-wrap;
+                        }
+
+                        // 内置 ECDICT 预制词表
+                        VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                cross-axis-alignment: center;
+                                Text { text: "内置词表:"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
+                                for p in [
+                                    { id: "zk", label: "中考" },
+                                    { id: "gk", label: "高考" },
+                                    { id: "cet4", label: "四级" },
+                                    { id: "cet6", label: "六级" },
+                                ] : RiButton {
+                                    text: p.label;
+                                    active: root.preset-id == p.id;
+                                    btn-height: 24px;
+                                    h-pad: 8px;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.select-preset(p.id); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                cross-axis-alignment: center;
+                                for p in [
+                                    { id: "ky", label: "考研" },
+                                    { id: "ielts", label: "雅思" },
+                                    { id: "toefl", label: "托福" },
+                                    { id: "oxford", label: "牛津3000" },
+                                ] : RiButton {
+                                    text: p.label;
+                                    active: root.preset-id == p.id;
+                                    btn-height: 24px;
+                                    h-pad: 6px;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.select-preset(p.id); }
+                                }
+                            }
+                            if root.preset-total-groups > 1 : HorizontalLayout {
+                                spacing: 6px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    text: "词频分组: 第 " + (root.preset-group + 1) + " / " + root.preset-total-groups + " 组 (50词/组)";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.primary-text;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                RiButton {
+                                    icon: Ri.skip-back;
+                                    text: "上一组";
+                                    enabled: root.preset-group > 0;
+                                    btn-height: 24px;
+                                    h-pad: 8px;
+                                    clicked => { root.step-preset-group(-1); }
+                                }
+                                RiButton {
+                                    icon: Ri.skip-forward;
+                                    text: "下一组";
+                                    enabled: root.preset-group + 1 < root.preset-total-groups;
+                                    btn-height: 24px;
+                                    h-pad: 8px;
+                                    clicked => { root.step-preset-group(1); }
+                                }
+                            }
                         }
 
                         Rectangle {
@@ -380,12 +454,13 @@ export component WordReadView inherits Rectangle {
                     }
 
                     // 单词列表
-                    if root.entries.length > 0 : ScrollView {
+                    if root.entries.length > 0 : ListView {
                         vertical-stretch: 1;
-                        VerticalLayout {
-                            alignment: start;
-                            spacing: 6px;
-                            for item in root.entries : Rectangle {
+                        for item in root.entries : Rectangle {
+                            height: 46px;
+                            Rectangle {
+                                y: 2px;
+                                width: parent.width;
                                 height: 42px;
                                 border-radius: 8px;
                                 border-width: 1px;

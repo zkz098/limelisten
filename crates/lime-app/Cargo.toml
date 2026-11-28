@@ -19,6 +19,7 @@ lime-asr = { path = "../lime-asr" }
 lime-store = { path = "../lime-store" }
 lime-tts = { path = "../lime-tts" }
 zip.workspace = true
+zstd.workspace = true
 slint.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
