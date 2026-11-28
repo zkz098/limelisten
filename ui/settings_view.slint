@@ -1,0 +1,356 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Ri, WhisperBuildRow, ModelBenchmarkRow } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+import { TtsEngineCard } from "tts_panel.slint";
+
+export component SettingsPage inherits Rectangle {
+    in-out property <int> active-tab: 0; // 0 = 转写引擎, 1 = 模型与测速, 2 = 单词带读
+    in property <[ModelBenchmarkRow]> bench-models: [];
+    in property <bool> is-benchmarking: false;
+    in property <string> bench-summary: "";
+    in property <bool> whisper-installed: false;
+    in property <string> whisper-status: "";
+    in property <[WhisperBuildRow]> whisper-builds: [];
+    in property <bool> tts-installed: false;
+    in property <bool> tts-ready: false;
+    in property <bool> has-subtitles: false;
+    in property <string> tts-status: "";
+    in property <string> tts-voice-label: "";
+    in property <bool> tts-downloading: false;
+    in property <string> tts-download-status: "";
+
+    callback close();
+    callback start-bench();
+    callback download-model(string);
+    callback download-whisper(string);
+    callback open-url(string);
+    callback cycle-tts-voice();
+    callback download-tts();
+    callback import-limeword();
+    callback export-limeword();
+
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+
+    VerticalLayout {
+        padding: 22px;
+        spacing: 16px;
+
+        // 顶部页面标题栏
+        HorizontalLayout {
+            spacing: 12px;
+            cross-axis-alignment: center;
+
+            Rectangle {
+                width: 38px; height: 38px; border-radius: 10px;
+                background: Theme.primary-soft;
+                RiIcon { icon: Ri.settings; icon-size: 20px; icon-color: Theme.primary; }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: "系统设置";
+                    font-size: 18px;
+                    font-weight: 800;
+                    color: Theme.text-title;
+                }
+                Text {
+                    text: "配置本地转写引擎、Whisper 语音模型与单词带读";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                }
+            }
+
+            RiButton {
+                icon: Ri.arrow-left;
+                text: "返回学习";
+                btn-height: 32px;
+                clicked => { root.close(); }
+            }
+        }
+
+        // Argon 风格横向标签页导航栏
+        Rectangle {
+            height: 42px;
+            background: Theme.bg-subtle;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border-light;
+
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 6px;
+
+                for tab in [
+                    { id: 0, label: "转写引擎", icon: Ri.cpu },
+                    { id: 1, label: "模型与测速", icon: Ri.speed },
+                    { id: 2, label: "单词带读 (TTS)", icon: Ri.voiceprint },
+                ] : Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 7px;
+                    background: root.active-tab == tab.id ? Theme.bg-card : (tab-touch.has-hover ? Theme.bg-hover : transparent);
+                    border-width: root.active-tab == tab.id ? 1px : 0px;
+                    border-color: root.active-tab == tab.id ? Theme.border-normal : transparent;
+                    animate background { duration: 150ms; easing: ease-out; }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        RiIcon {
+                            icon: tab.icon;
+                            icon-size: 15px;
+                            icon-color: root.active-tab == tab.id ? Theme.primary : Theme.text-muted;
+                        }
+                        Text {
+                            text: tab.label;
+                            font-size: 13px;
+                            font-weight: root.active-tab == tab.id ? 700 : 500;
+                            color: root.active-tab == tab.id ? Theme.primary-text : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 底部 Argon 靛蓝激活线
+                    if root.active-tab == tab.id : Rectangle {
+                        y: parent.height - 2px;
+                        x: (parent.width - min(64px, parent.width - 24px)) / 2;
+                        width: min(64px, parent.width - 24px);
+                        height: 2px;
+                        border-radius: 1px;
+                        background: Theme.primary;
+                    }
+
+                    tab-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.active-tab = tab.id; }
+                    }
+                }
+            }
+        }
+
+        // 标签页内容区
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 14px;
+
+                // ---- Tab 0: 转写引擎 ----
+                if root.active-tab == 0 : VerticalLayout {
+                    spacing: 14px;
+
+                    Rectangle {
+                        background: root.whisper-installed ? Theme.success-soft : Theme.warning-soft;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.whisper-installed ? Theme.success-border : Theme.warning-border;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                cross-axis-alignment: center;
+                                RiIcon {
+                                    icon: root.whisper-installed ? Ri.check : Ri.tools;
+                                    icon-size: 18px;
+                                    icon-color: root.whisper-installed ? Theme.success-text : Theme.warning;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: "whisper-cli 本地转写引擎"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
+                                    Text { text: root.whisper-status; font-size: 12px; color: root.whisper-installed ? Theme.success-text : Theme.warning-text; overflow: elide; }
+                                }
+                                if !root.whisper-installed && root.whisper-status == "缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64" : RiButton {
+                                    icon: Ri.download; text: "下载 VC++ 运行库"; btn-height: 28px;
+                                    clicked => { root.open-url("https://aka.ms/vs/17/release/vc_redist.x64.exe"); }
+                                }
+                            }
+
+                            for b in root.whisper-builds : Rectangle {
+                                height: 42px;
+                                background: Theme.bg-card;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: b.installed ? Theme.success-border : Theme.border-light;
+
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+                                    Text { text: b.name; font-size: 12px; font-weight: 700; color: Theme.text-main; width: 120px; }
+                                    Text { text: b.desc; font-size: 12px; color: Theme.text-secondary; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                    Text { text: b.size-str; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+
+                                    if b.installed && !b.downloading : Rectangle {
+                                        width: 78px; height: 26px; border-radius: 6px; background: Theme.success-soft;
+                                        HorizontalLayout {
+                                            alignment: center; spacing: 4px;
+                                            RiIcon { icon: Ri.check; icon-size: 12px; icon-color: Theme.success-text; }
+                                            Text { text: "已就绪"; font-size: 11px; font-weight: 600; color: Theme.success-text; vertical-alignment: center; }
+                                        }
+                                    }
+                                    if b.downloading : Rectangle {
+                                        width: 230px; height: 26px; border-radius: 6px; background: Theme.info-soft;
+                                        HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px; alignment: center;
+                                            Text { text: b.download-status; font-size: 11px; font-weight: 600; color: Theme.info-text; vertical-alignment: center; overflow: elide; }
+                                        }
+                                    }
+                                    if !b.installed && !b.downloading : RiButton {
+                                        icon: Ri.download; text: "下载"; btn-height: 26px;
+                                        clicked => { root.download-whisper(b.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+                        HorizontalLayout {
+                            padding: 14px; spacing: 10px; cross-axis-alignment: center;
+                            RiIcon { icon: Ri.info; icon-size: 16px; icon-color: Theme.primary; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "转写完全在本地离线运行。拥有 NVIDIA 显卡时建议优先选择 CUDA 加速版本以显著提升转写速度。";
+                                font-size: 12px; color: Theme.text-secondary; wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // ---- Tab 1: 模型与测速 ----
+                if root.active-tab == 1 : VerticalLayout {
+                    spacing: 12px;
+
+                    for row in root.bench-models : Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: row.is-recommended ? Theme.success-border : Theme.border-light;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 12px; alignment: center;
+                                Rectangle {
+                                    width: 72px; height: 30px; border-radius: 7px;
+                                    background: row.spec == "turbo" ? Theme.purple-soft : (row.spec == "small" ? Theme.primary-soft : (row.spec == "base" ? Theme.success-soft : Theme.amber-soft));
+                                    Text {
+                                        text: row.name; font-size: 12px; font-weight: 700;
+                                        color: row.spec == "turbo" ? Theme.purple-text : (row.spec == "small" ? Theme.primary-text : (row.spec == "base" ? Theme.success-text : Theme.amber-text));
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px;
+                                    Text { text: row.desc; font-size: 13px; font-weight: 600; color: Theme.text-main; }
+                                    Text {
+                                        text: row.filename + " · " + (row.installed ? ("已就绪 (" + row.file-size + ")") : ("未安装 (" + row.file-size + ")"));
+                                        font-size: 11px; color: row.installed ? Theme.success-text : Theme.text-secondary;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 175px; height: 30px; border-radius: 7px;
+                                    background: row.is-recommended ? Theme.success-soft : Theme.bg-card;
+                                    border-width: 1px; border-color: row.is-recommended ? Theme.success-border : Theme.border-light;
+                                    HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 4px;
+                                        if row.is-recommended : RiIcon { icon: Ri.check; icon-size: 13px; icon-color: Theme.success-text; }
+                                        Text {
+                                            text: row.bench-status; font-size: 11px;
+                                            font-weight: row.is-recommended ? 700 : 500;
+                                            color: row.is-recommended ? Theme.success-text : Theme.text-secondary;
+                                            overflow: elide; vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                if !row.installed && !row.downloading : RiButton {
+                                    text: "下载 (" + row.file-size + ")"; icon: Ri.download; btn-height: 30px;
+                                    clicked => { root.download-model(row.spec); }
+                                }
+                                if row.downloading : Rectangle {
+                                    width: 130px; height: 30px; border-radius: 7px; background: Theme.info-soft;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        Text { text: row.download-status; font-size: 11px; font-weight: 600; color: Theme.info-text; vertical-alignment: center; }
+                                    }
+                                }
+                                if row.installed && !row.downloading : Rectangle {
+                                    width: 82px; height: 30px; border-radius: 7px; background: Theme.bg-card; border-width: 1px; border-color: Theme.border-light;
+                                    HorizontalLayout {
+                                        alignment: center; spacing: 4px;
+                                        RiIcon { icon: Ri.check; icon-size: 13px; icon-color: Theme.success-text; }
+                                        Text { text: "已就绪"; font-size: 11px; font-weight: 600; color: Theme.success-text; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                            if row.downloading : progress-bg := Rectangle {
+                                height: 5px; border-radius: 2px; background: Theme.border-light;
+                                Rectangle {
+                                    x: 0; width: progress-bg.width * max(0.02, min(1.0, row.download-progress));
+                                    height: 100%; border-radius: 2px; background: Theme.info-text;
+                                    animate width { duration: 200ms; easing: ease-out; }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-light; }
+                    HorizontalLayout {
+                        spacing: 12px; alignment: center;
+                        Text { horizontal-stretch: 1; text: root.bench-summary; font-size: 12px; color: Theme.text-secondary; font-weight: 500; }
+                        RiButton { primary: true; icon: Ri.play; text: root.is-benchmarking ? "测速中..." : "开始测速"; enabled: !root.is-benchmarking; btn-height: 34px; clicked => { root.start-bench(); } }
+                    }
+                }
+
+                // ---- Tab 2: 单词带读 (TTS) ----
+                if root.active-tab == 2 : VerticalLayout {
+                    spacing: 14px;
+
+                    TtsEngineCard {
+                        installed: root.tts-installed; ready: root.tts-ready; has-subtitles: root.has-subtitles; status-text: root.tts-status; voice-label: root.tts-voice-label;
+                        downloading: root.tts-downloading; download-status: root.tts-download-status;
+                        card-bg: root.tts-ready ? Theme.success-soft : Theme.warning-soft;
+                        card-border: root.tts-ready ? Theme.success-border : Theme.warning-border;
+                        title-color: Theme.text-title;
+                        status-color: root.tts-ready ? Theme.success-text : Theme.warning-text;
+                        voice-hover-bg: Theme.success-soft;
+                        dl-prog-bg: Theme.info-soft; dl-prog-text: Theme.info-text;
+                        dl-btn-bg: Theme.warning; dl-btn-hover-bg: Theme.warning-text;
+                        cycle-voice => { root.cycle-tts-voice(); }
+                        download => { root.download-tts(); }
+                        import-limeword => { root.import-limeword(); }
+                        export-limeword => { root.export-limeword(); }
+                    }
+
+                    Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+                        HorizontalLayout {
+                            padding: 14px; spacing: 10px; cross-axis-alignment: center;
+                            RiIcon { icon: Ri.info; icon-size: 16px; icon-color: Theme.primary; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "开启「单词带读」后，点击字幕中的任意单词即可通过本地 Kokoro-82M 引擎实时朗读发音；也可预推理导出 .limeword 词库包供离线课堂使用。";
+                                font-size: 12px; color: Theme.text-secondary; wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

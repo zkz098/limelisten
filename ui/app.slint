@@ -6,7 +6,8 @@ import {
 } from "theme.slint";
 import { RiButton, RiIcon, NavItem, AudioVisualizer, SubtitleStage } from "components.slint";
 import { ExerciseView } from "exercise_view.slint";
-import { BenchModal, AboutModal, ExerciseModal } from "modals.slint";
+import { SettingsPage } from "settings_view.slint";
+import { AboutModal, ExerciseModal } from "modals.slint";
 
 export {
     MediaRow, ChapterRow, WordCell, WhisperBuildRow,
@@ -79,7 +80,7 @@ export component MainWindow inherits Window {
 
     // ---- 关于模态框与自更新 ----
     in-out property <bool> show-about-modal: false;
-    in-out property <string> app-version: "0.1.7";
+    in-out property <string> app-version: "0.2.0";
     in-out property <string> github-url: "https://github.com/zkz098/limelisten";
     in-out property <string> license-name: "GPL-3.0-or-later";
     in-out property <int> update-state: 0;
@@ -243,24 +244,24 @@ export component MainWindow inherits Window {
                 NavItem {
                     icon: Ri.captions;
                     label: "逐词字幕";
-                    active: root.main-tab == 0;
+                    active: !root.show-bench-modal && root.main-tab == 0;
                     compact: root.rail-compact;
-                    clicked => { root.main-tab = 0; }
+                    clicked => { root.show-bench-modal = false; root.main-tab = 0; }
                 }
                 NavItem {
                     icon: Ri.survey;
                     label: "听力试题";
                     badge: root.has-exercises ? "已导" : "";
-                    active: root.main-tab == 1;
+                    active: !root.show-bench-modal && root.main-tab == 1;
                     compact: root.rail-compact;
-                    clicked => { root.main-tab = 1; }
+                    clicked => { root.show-bench-modal = false; root.main-tab = 1; }
                 }
                 NavItem {
                     icon: Ri.layout-column;
                     label: "题文对照";
-                    active: root.main-tab == 2;
+                    active: !root.show-bench-modal && root.main-tab == 2;
                     compact: root.rail-compact;
-                    clicked => { root.main-tab = 2; }
+                    clicked => { root.show-bench-modal = false; root.main-tab = 2; }
                 }
 
                 Rectangle { height: 8px; }
@@ -294,8 +295,9 @@ export component MainWindow inherits Window {
                 Rectangle { height: 4px; }
 
                 NavItem {
-                    icon: Ri.equalizer;
-                    label: "模型与测速";
+                    icon: Ri.settings;
+                    label: "系统设置";
+                    active: root.show-bench-modal;
                     compact: root.rail-compact;
                     clicked => { root.open-bench-modal(); }
                 }
@@ -315,8 +317,35 @@ export component MainWindow inherits Window {
             padding: root.exercise-presentation-mode ? 0px : 14px;
             spacing: 14px;
 
+            // ---------------- Argon 标签页化系统设置页面 ----------------
+            if !root.exercise-presentation-mode && root.show-bench-modal : SettingsPage {
+                vertical-stretch: 1;
+                bench-models: root.bench-models;
+                is-benchmarking: root.is-benchmarking;
+                bench-summary: root.bench-summary;
+                whisper-installed: root.whisper-installed;
+                whisper-status: root.whisper-status;
+                whisper-builds: root.whisper-builds;
+                tts-installed: root.tts-installed;
+                tts-ready: root.tts-ready;
+                has-subtitles: root.has-subtitles;
+                tts-status: root.tts-status;
+                tts-voice-label: root.tts-voice-label;
+                tts-downloading: root.tts-downloading;
+                tts-download-status: root.tts-download-status;
+                close => { root.close-bench-modal(); }
+                start-bench => { root.start-bench(); }
+                download-model(s) => { root.download-model(s); }
+                download-whisper(id) => { root.download-whisper(id); }
+                open-url(u) => { root.open-url(u); }
+                cycle-tts-voice => { root.cycle-tts-voice(); }
+                download-tts => { root.download-tts(); }
+                import-limeword => { root.import-limeword(); }
+                export-limeword => { root.export-limeword(); }
+            }
+
             // ---------------- 精简顶部上下文栏 ----------------
-            if !root.exercise-presentation-mode : Rectangle {
+            if !root.exercise-presentation-mode && !root.show-bench-modal : Rectangle {
                 height: 52px;
                 background: Theme.bg-card;
                 border-radius: 12px;
@@ -397,7 +426,7 @@ export component MainWindow inherits Window {
             }
 
             // ---------------- 主体工作区 ----------------
-            HorizontalLayout {
+            if root.exercise-presentation-mode || !root.show-bench-modal : HorizontalLayout {
                 spacing: 14px;
                 vertical-stretch: 1;
 
@@ -938,32 +967,6 @@ export component MainWindow inherits Window {
     }
 
     // ================= 模态框 =================
-    BenchModal {
-        show: root.show-bench-modal;
-        bench-models: root.bench-models;
-        is-benchmarking: root.is-benchmarking;
-        bench-summary: root.bench-summary;
-        whisper-installed: root.whisper-installed;
-        whisper-status: root.whisper-status;
-        whisper-builds: root.whisper-builds;
-        tts-installed: root.tts-installed;
-        tts-ready: root.tts-ready;
-        has-subtitles: root.has-subtitles;
-        tts-status: root.tts-status;
-        tts-voice-label: root.tts-voice-label;
-        tts-downloading: root.tts-downloading;
-        tts-download-status: root.tts-download-status;
-        close => { root.close-bench-modal(); }
-        start-bench => { root.start-bench(); }
-        download-model(s) => { root.download-model(s); }
-        download-whisper(id) => { root.download-whisper(id); }
-        open-url(u) => { root.open-url(u); }
-        cycle-tts-voice => { root.cycle-tts-voice(); }
-        download-tts => { root.download-tts(); }
-        import-limeword => { root.import-limeword(); }
-        export-limeword => { root.export-limeword(); }
-    }
-
     AboutModal {
         show: root.show-about-modal;
         app-version: root.app-version;
