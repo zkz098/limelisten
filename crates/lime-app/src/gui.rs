@@ -1228,6 +1228,19 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     let tts_ctrl = crate::tts::TtsController::spawn(ui.as_weak());
     crate::tts::wire_tts(&ui, &tts_ctrl);
     {
+        let state_wr = state.clone();
+        crate::word_read::wire_word_read(&ui, &tts_ctrl, move || {
+            let st = state_wr.borrow();
+            let mut set = std::collections::BTreeSet::new();
+            for w in &st.current_words {
+                if lime_tts::g2p::is_speakable_word(&w.text) {
+                    set.insert(lime_tts::g2p::normalize_word(&w.text));
+                }
+            }
+            set.into_iter().collect()
+        });
+    }
+    {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let tts_ctrl_exp = tts_ctrl.clone();

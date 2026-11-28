@@ -1,0 +1,397 @@
+//! 单词带读页面控制器：词表解析、文件导入、字幕提取与智能停顿带读控制。
+
+use crate::tts::TtsController;
+use crate::tts_session::WordReadConfig;
+use crate::{paths, MainWindow, WordListEntry};
+use lime_tts::DEFAULT_VOICE_ID;
+use slint::{ComponentHandle as _, Model as _, ModelRc, VecModel};
+use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedWord {
+    pub word: String,
+    pub note: String,
+}
+
+/// 解析用户输入的单词表文本：
+/// - 支持每行一个单词/短语，或逗号/分号分隔；
+/// - 自动去除常见序号前缀（如 `1.`、`1)`、`- `、`• `）；
+/// - 支持提取行内音标/中文释义作为备注（如 `abandon /əˈbændən/ v. 放弃`）。
+pub fn parse_word_list(raw: &str) -> Vec<ParsedWord> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let has_cjk = line.chars().any(is_cjk);
+        let has_sep =
+            line.contains(',') || line.contains(';') || line.contains('，') || line.contains('；');
+        if !has_cjk && has_sep {
+            for part in line.split([',', ';', '，', '；']) {
+                if let Some(pw) = parse_single_item(part) {
+                    out.push(pw);
+                }
+            }
+        } else if let Some(pw) = parse_single_item(line) {
+            out.push(pw);
+        }
+    }
+    out
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn strip_list_prefix(s: &str) -> &str {
+    let s = s.trim();
+    for bullet in ["- ", "* ", "• ", "· "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            return rest.trim_start();
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')' | b':') {
+        return s[i + 1..].trim_start();
+    }
+    s
+}
+
+fn parse_single_item(raw: &str) -> Option<ParsedWord> {
+    let cleaned = strip_list_prefix(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    // 切分英文前缀与音标/中文/释义后缀
+    let mut split_at = cleaned.len();
+    for (idx, ch) in cleaned.char_indices() {
+        if !(ch.is_ascii_alphabetic() || ch == '\'' || ch == '-' || ch == ' ') {
+            split_at = idx;
+            break;
+        }
+    }
+
+    let word_part = cleaned[..split_at].trim();
+    let note_part = cleaned[split_at..].trim();
+
+    // 若包含诸如 "apple n. 苹果"（即释义词性标记如 n./v./adj./adv.），把词性归入 note
+    let (word, note) = split_pos_marker(word_part, note_part);
+    if !lime_tts::g2p::is_speakable_word(&word) {
+        return None;
+    }
+    Some(ParsedWord { word, note })
+}
+
+fn split_pos_marker(word_part: &str, note_part: &str) -> (String, String) {
+    let tokens: Vec<&str> = word_part.split_whitespace().collect();
+    if tokens.len() >= 2 && note_part.starts_with('.') {
+        let last = tokens.last().copied().unwrap_or("");
+        if matches!(
+            last,
+            "n" | "v"
+                | "vt"
+                | "vi"
+                | "adj"
+                | "adv"
+                | "prep"
+                | "conj"
+                | "pron"
+                | "num"
+                | "int"
+                | "art"
+        ) {
+            let w = tokens[..tokens.len() - 1].join(" ");
+            let n = format!("{last}{note_part}");
+            return (w, n);
+        }
+    }
+    (word_part.to_string(), note_part.to_string())
+}
+
+fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
+    let voice_id = ui.get_tts_voice().to_string();
+    let voice_id = if voice_id.is_empty() {
+        DEFAULT_VOICE_ID.to_string()
+    } else {
+        voice_id
+    };
+    WordReadConfig {
+        voice_id,
+        speed: ui.get_wr_read_speed().clamp(0.5, 1.8),
+        repeat_count: ui.get_wr_repeat_count().clamp(1, 5) as u8,
+        smart_pause: ui.get_wr_smart_pause(),
+        smart_multiplier: ui.get_wr_smart_multiplier().clamp(0.5, 4.0),
+        fixed_pause_ms: ui.get_wr_fixed_pause_ms().clamp(200, 10_000) as u64,
+        loop_list: ui.get_wr_loop_list(),
+    }
+}
+
+fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
+    let parsed = parse_word_list(&ui.get_wr_input_text());
+    let rows: Vec<WordListEntry> = parsed
+        .iter()
+        .enumerate()
+        .map(|(i, p)| WordListEntry {
+            idx: i as i32,
+            word: p.word.clone().into(),
+            note: p.note.clone().into(),
+        })
+        .collect();
+    ui.set_wr_entries(ModelRc::new(VecModel::from(rows)));
+    parsed.into_iter().map(|p| p.word).collect()
+}
+
+fn current_ui_words(ui: &MainWindow) -> Vec<String> {
+    let model = ui.get_wr_entries();
+    (0..model.row_count())
+        .filter_map(|i| model.row_data(i).map(|e| e.word.to_string()))
+        .collect()
+}
+
+pub fn wire_word_read<F>(ui: &MainWindow, ctrl: &TtsController, extract_subtitles: F)
+where
+    F: Fn() -> Vec<String> + 'static,
+{
+    let extract_cb = Rc::new(extract_subtitles);
+
+    let ui_weak = ui.as_weak();
+    ui.on_wr_parse_input(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let words = sync_parsed_entries(&ui);
+        ui.set_wr_current_index(-1);
+        ui.set_wr_live_status(format!("已解析 {} 个单词", words.len()).into());
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_wr_import_file(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("单词表文本", &["txt", "csv", "md"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                ui.set_wr_input_text(text.into());
+                let words = sync_parsed_entries(&ui);
+                ui.set_wr_current_index(-1);
+                ui.set_wr_live_status(format!("已导入 {} 个单词", words.len()).into());
+            }
+            Err(e) => ui.set_status(format!("读取词表文件失败: {e}").into()),
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let extract = extract_cb.clone();
+    ui.on_wr_extract_from_subtitles(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let words = extract();
+        if words.is_empty() {
+            ui.set_status("当前字幕中没有可提取的英文单词".into());
+            return;
+        }
+        ui.set_wr_input_text(words.join("\n").into());
+        let parsed = sync_parsed_entries(&ui);
+        ui.set_wr_current_index(-1);
+        ui.set_wr_live_status(format!("已从字幕提取 {} 个不重复单词", parsed.len()).into());
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_clear = ctrl.clone();
+    ui.on_wr_clear_input(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        ctrl_clear.stop_read_list();
+        ui.set_wr_input_text("".into());
+        ui.set_wr_entries(ModelRc::new(VecModel::default()));
+        ui.set_wr_current_index(-1);
+        ui.set_wr_live_status("".into());
+    });
+
+    wire_playback_callbacks(ui, ctrl);
+    wire_settings_callbacks(ui, ctrl);
+}
+
+fn wire_playback_callbacks(ui: &MainWindow, ctrl: &TtsController) {
+    let ui_weak = ui.as_weak();
+    let ctrl_start = ctrl.clone();
+    ui.on_wr_start_or_resume(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        if !paths::tts_ready() {
+            ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
+            ui.set_show_bench_modal(true);
+            return;
+        }
+        if ui.get_wr_is_paused() {
+            ctrl_start.update_read_config(read_config_from_ui(&ui));
+            ctrl_start.resume_read_list();
+            return;
+        }
+        let words = sync_parsed_entries(&ui);
+        if words.is_empty() {
+            ui.set_wr_live_status("请先输入或导入单词表".into());
+            return;
+        }
+        let cur = ui.get_wr_current_index();
+        let start_idx = if cur >= 0 && (cur as usize) < words.len() {
+            cur as usize
+        } else {
+            0
+        };
+        ctrl_start.start_read_list(words, start_idx, read_config_from_ui(&ui));
+    });
+
+    let ctrl_pause = ctrl.clone();
+    ui.on_wr_pause(move || ctrl_pause.pause_read_list());
+
+    let ctrl_stop = ctrl.clone();
+    ui.on_wr_stop(move || ctrl_stop.stop_read_list());
+
+    let ctrl_prev = ctrl.clone();
+    ui.on_wr_prev_word(move || ctrl_prev.prev_read_word());
+
+    let ctrl_next = ctrl.clone();
+    ui.on_wr_next_word(move || ctrl_next.next_read_word());
+
+    let ui_weak = ui.as_weak();
+    let ctrl_jump = ctrl.clone();
+    ui.on_wr_jump_to_word(move |idx| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        if !paths::tts_ready() {
+            ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
+            ui.set_show_bench_modal(true);
+            return;
+        }
+        if idx < 0 {
+            return;
+        }
+        let target = idx as usize;
+        if ui.get_wr_is_playing() || ui.get_wr_is_paused() {
+            ctrl_jump.jump_read_word(target);
+        } else {
+            let words = current_ui_words(&ui);
+            if target < words.len() {
+                ctrl_jump.start_read_list(words, target, read_config_from_ui(&ui));
+            }
+        }
+    });
+}
+
+fn wire_settings_callbacks(ui: &MainWindow, ctrl: &TtsController) {
+    let ui_weak = ui.as_weak();
+    let ctrl_spd = ctrl.clone();
+    ui.on_wr_step_speed(move |delta| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let next = ((ui.get_wr_read_speed() + delta) * 100.0).round() / 100.0;
+        ui.set_wr_read_speed(next.clamp(0.6, 1.5));
+        ctrl_spd.update_read_config(read_config_from_ui(&ui));
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_rep = ctrl.clone();
+    ui.on_wr_cycle_repeat(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let next = match ui.get_wr_repeat_count() {
+            1 => 2,
+            2 => 3,
+            _ => 1,
+        };
+        ui.set_wr_repeat_count(next);
+        ctrl_rep.update_read_config(read_config_from_ui(&ui));
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_sp = ctrl.clone();
+    ui.on_wr_toggle_smart_pause(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        ui.set_wr_smart_pause(!ui.get_wr_smart_pause());
+        ctrl_sp.update_read_config(read_config_from_ui(&ui));
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_mult = ctrl.clone();
+    ui.on_wr_step_smart_multiplier(move |delta| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let next = ((ui.get_wr_smart_multiplier() + delta) * 100.0).round() / 100.0;
+        ui.set_wr_smart_multiplier(next.clamp(0.75, 3.0));
+        ctrl_mult.update_read_config(read_config_from_ui(&ui));
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_fix = ctrl.clone();
+    ui.on_wr_step_fixed_pause(move |delta| {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let next = (ui.get_wr_fixed_pause_ms() + delta).clamp(500, 6000);
+        ui.set_wr_fixed_pause_ms(next);
+        ctrl_fix.update_read_config(read_config_from_ui(&ui));
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_loop = ctrl.clone();
+    ui.on_wr_toggle_loop_list(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        ui.set_wr_loop_list(!ui.get_wr_loop_list());
+        ctrl_loop.update_read_config(read_config_from_ui(&ui));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_word_list, ParsedWord};
+
+    #[test]
+    fn parses_plain_and_comma_separated_words() {
+        let parsed = parse_word_list("apple, banana; cherry\nhello world");
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedWord {
+                    word: "apple".into(),
+                    note: "".into()
+                },
+                ParsedWord {
+                    word: "banana".into(),
+                    note: "".into()
+                },
+                ParsedWord {
+                    word: "cherry".into(),
+                    note: "".into()
+                },
+                ParsedWord {
+                    word: "hello world".into(),
+                    note: "".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_numbered_vocab_with_phonetics_and_gloss() {
+        let parsed = parse_word_list(
+            "1. abandon /əˈbændən/ v. 放弃\n2) ability n. 能力\n- look forward to 期待",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedWord {
+                    word: "abandon".into(),
+                    note: "/əˈbændən/ v. 放弃".into()
+                },
+                ParsedWord {
+                    word: "ability".into(),
+                    note: "n. 能力".into()
+                },
+                ParsedWord {
+                    word: "look forward to".into(),
+                    note: "期待".into()
+                },
+            ]
+        );
+    }
+}

@@ -19,8 +19,10 @@ mod exercise_sync;
 mod gui;
 mod paths;
 mod tts;
+mod tts_session;
 mod updater;
 mod window_fit;
+mod word_read;
 
 slint::include_modules!();
 

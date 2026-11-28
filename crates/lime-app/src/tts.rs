@@ -1,33 +1,25 @@
 //! 单词带读控制器：管理 Kokoro-82M 本地 TTS 推理线程、短音频输出与模型一键下载。
 
+use crate::tts_session::{worker_loop, TtsCmd, WordReadConfig};
 use crate::{paths, MainWindow};
 use crossbeam_channel::{bounded, Sender};
-use lime_audio::OneShotPlayer;
 use lime_tts::engine::KokoroEngine;
-use lime_tts::{
-    LimeWordPack, TtsConfig, TtsService, DEFAULT_VOICE_ID, KOKORO_SAMPLE_RATE, PRESET_VOICES,
-};
+use lime_tts::{LimeWordPack, DEFAULT_VOICE_ID, KOKORO_SAMPLE_RATE, PRESET_VOICES};
 use slint::ComponentHandle as _;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-struct SpeakJob {
-    text: String,
-    voice_id: String,
-    speed: f32,
-}
-
 #[derive(Clone)]
 pub struct TtsController {
-    tx: Sender<SpeakJob>,
+    tx: Sender<TtsCmd>,
     downloading: Arc<AtomicBool>,
 }
 
 impl TtsController {
     pub fn spawn(ui_weak: slint::Weak<MainWindow>) -> Self {
-        let (tx, rx) = bounded::<SpeakJob>(16);
+        let (tx, rx) = bounded::<TtsCmd>(32);
         std::thread::Builder::new()
             .name("lime-tts-worker".into())
             .spawn(move || worker_loop(rx, ui_weak))
@@ -55,11 +47,47 @@ impl TtsController {
             voice_id
         };
         ui.set_status(format!("带读: {clean}").into());
-        let _ = self.tx.try_send(SpeakJob {
+        let _ = self.tx.try_send(TtsCmd::SpeakOnce {
             text: clean,
             voice_id,
             speed: 0.95,
         });
+    }
+
+    pub fn start_read_list(&self, words: Vec<String>, start_idx: usize, config: WordReadConfig) {
+        let _ = self.tx.try_send(TtsCmd::StartReadList {
+            words,
+            start_idx,
+            config,
+        });
+    }
+
+    pub fn pause_read_list(&self) {
+        let _ = self.tx.try_send(TtsCmd::PauseRead);
+    }
+
+    pub fn resume_read_list(&self) {
+        let _ = self.tx.try_send(TtsCmd::ResumeRead);
+    }
+
+    pub fn stop_read_list(&self) {
+        let _ = self.tx.try_send(TtsCmd::StopRead);
+    }
+
+    pub fn next_read_word(&self) {
+        let _ = self.tx.try_send(TtsCmd::NextWord);
+    }
+
+    pub fn prev_read_word(&self) {
+        let _ = self.tx.try_send(TtsCmd::PrevWord);
+    }
+
+    pub fn jump_read_word(&self, idx: usize) {
+        let _ = self.tx.try_send(TtsCmd::JumpWord(idx));
+    }
+
+    pub fn update_read_config(&self, config: WordReadConfig) {
+        let _ = self.tx.try_send(TtsCmd::UpdateReadConfig(config));
     }
 
     pub fn start_download(&self, ui: &MainWindow) {
@@ -165,69 +193,6 @@ impl TtsController {
             });
         });
     }
-}
-
-fn worker_loop(rx: crossbeam_channel::Receiver<SpeakJob>, ui_weak: slint::Weak<MainWindow>) {
-    let mut service: Option<TtsService> = None;
-    let mut player: Option<Arc<OneShotPlayer>> = None;
-
-    while let Ok(mut job) = rx.recv() {
-        // 连续快速点击时，只保留队列中最新一个单词，避免排队积压。
-        while let Ok(newer) = rx.try_recv() {
-            job = newer;
-        }
-        let dylib = paths::find_onnxruntime_dylib();
-        let model = paths::find_tts_model();
-        let voices = paths::find_tts_voices();
-        let packs = paths::find_limeword_packs();
-        if packs.is_empty() && (dylib.is_none() || model.is_none() || voices.is_none()) {
-            continue;
-        }
-
-        let svc = service.get_or_insert_with(|| {
-            TtsService::new(TtsConfig {
-                dylib_path: dylib.clone(),
-                model_path: model.clone(),
-                voices_path: voices.clone(),
-                voice_id: job.voice_id.clone(),
-                speed: job.speed,
-                threads: 2,
-            })
-        });
-        svc.update_paths(dylib, model, voices);
-        svc.ensure_limeword_packs(&packs);
-        svc.update_voice(&job.voice_id);
-        svc.update_speed(job.speed);
-
-        match svc.speak_samples(&job.text) {
-            Ok((samples, rate)) => {
-                if player.is_none() {
-                    match OneShotPlayer::new() {
-                        Ok(p) => player = Some(Arc::new(p)),
-                        Err(e) => {
-                            push_status(&ui_weak, format!("音频设备打开失败: {e}"));
-                            continue;
-                        }
-                    }
-                }
-                if let Some(p) = &player {
-                    p.play_mono(&samples, rate);
-                }
-            }
-            Err(e) => {
-                push_status(&ui_weak, format!("带读失败: {e}"));
-            }
-        }
-    }
-}
-
-fn push_status(ui_weak: &slint::Weak<MainWindow>, msg: String) {
-    let ui_weak = ui_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = ui_weak.upgrade() {
-            ui.set_status(msg.into());
-        }
-    });
 }
 
 fn push_dl_status(ui_weak: &slint::Weak<MainWindow>, msg: String) {

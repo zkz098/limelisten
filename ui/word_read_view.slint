@@ -1,0 +1,502 @@
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme, Ri, WordListEntry } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+
+export component WordReadView inherits Rectangle {
+    in-out property <string> input-text: "";
+    in property <[WordListEntry]> entries: [];
+    in property <int> current-index: -1;
+    in property <bool> is-playing: false;
+    in property <bool> is-paused: false;
+    in property <string> live-status: "";
+    in property <bool> tts-ready: false;
+    in property <string> tts-voice-label: "";
+    in property <bool> has-subtitles: false;
+
+    in property <float> read-speed: 0.95;
+    in property <int> repeat-count: 1;
+    in property <bool> smart-pause: true;
+    in property <float> smart-multiplier: 1.5;
+    in property <int> fixed-pause-ms: 1500;
+    in property <bool> loop-list: false;
+    in-out property <bool> hide-words: false;
+
+    callback parse-input();
+    callback import-file();
+    callback extract-from-subtitles();
+    callback clear-input();
+    callback start-or-resume();
+    callback pause-read();
+    callback stop-read();
+    callback prev-word();
+    callback next-word();
+    callback jump-to-word(int);
+    callback cycle-voice();
+    callback open-tts-settings();
+    callback step-speed(float);
+    callback cycle-repeat();
+    callback toggle-smart-pause();
+    callback step-smart-multiplier(float);
+    callback step-fixed-pause(int);
+    callback toggle-loop-list();
+
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        // 顶部标题与引擎状态栏
+        HorizontalLayout {
+            height: 34px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            RiIcon {
+                icon: Ri.voiceprint;
+                icon-size: 18px;
+                icon-color: Theme.primary;
+            }
+            Text {
+                text: "单词带读";
+                font-size: 15px;
+                font-weight: 700;
+                color: Theme.text-title;
+                vertical-alignment: center;
+            }
+            if root.entries.length > 0 : Rectangle {
+                height: 22px;
+                border-radius: 11px;
+                background: Theme.primary-soft;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    alignment: center;
+                    Text {
+                        text: "共 " + root.entries.length + " 词";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: Theme.primary-text;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.tts-ready : RiButton {
+                icon: Ri.volume;
+                text: root.tts-voice-label;
+                btn-height: 28px;
+                clicked => { root.cycle-voice(); }
+            }
+            if !root.tts-ready : RiButton {
+                icon: Ri.download;
+                text: "下载带读引擎";
+                primary: true;
+                btn-height: 28px;
+                clicked => { root.open-tts-settings(); }
+            }
+            RiButton {
+                icon: root.hide-words ? Ri.eye : Ri.eye-off;
+                text: root.hide-words ? "显示单词" : "盲听写";
+                active: root.hide-words;
+                btn-height: 28px;
+                clicked => { root.hide-words = !root.hide-words; }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border-light; }
+
+        // 主体左右分栏
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 14px;
+
+            // 左侧：词表输入 + 智能停顿设置
+            VerticalLayout {
+                horizontal-stretch: 2;
+                spacing: 12px;
+
+                // 输入卡片
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg-subtle;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border-light;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: "输入单词表";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.text-title;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            RiButton {
+                                icon: Ri.folder-open;
+                                text: "导入 .txt";
+                                btn-height: 26px;
+                                h-pad: 8px;
+                                clicked => { root.import-file(); }
+                            }
+                            RiButton {
+                                icon: Ri.captions;
+                                text: "提取字幕词";
+                                enabled: root.has-subtitles;
+                                btn-height: 26px;
+                                h-pad: 8px;
+                                clicked => { root.extract-from-subtitles(); }
+                            }
+                            RiButton {
+                                icon: Ri.delete-icon;
+                                text: "清空";
+                                btn-height: 26px;
+                                h-pad: 8px;
+                                clicked => { root.clear-input(); }
+                            }
+                        }
+
+                        Text {
+                            text: "每行一个单词或短语，也可用逗号分隔；支持附带音标与中文释义（如: abandon /əˈbændən/ 放弃）";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.bg-card;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.border-normal;
+                            TextEdit {
+                                x: 4px;
+                                y: 4px;
+                                width: parent.width - 8px;
+                                height: parent.height - 8px;
+                                text <=> root.input-text;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            RiButton {
+                                icon: Ri.check;
+                                text: "解析并更新词表";
+                                btn-height: 30px;
+                                clicked => { root.parse-input(); }
+                            }
+                        }
+                    }
+                }
+
+                // 带读参数与智能停顿卡片
+                Rectangle {
+                    background: Theme.bg-subtle;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border-light;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "带读与智能停顿设置";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Theme.text-title;
+                        }
+
+                        // 语速 + 每词遍数
+                        HorizontalLayout {
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Text { text: "语速"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; width: 40px; }
+                            RiButton { icon: Ri.subtract; btn-height: 26px; h-pad: 6px; clicked => { root.step-speed(-0.1); } }
+                            Text {
+                                text: round(root.read-speed * 100) / 100 + "x";
+                                font-size: 12px; font-weight: 700; color: Theme.text-title;
+                                width: 42px; horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            RiButton { icon: Ri.add; btn-height: 26px; h-pad: 6px; clicked => { root.step-speed(0.1); } }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            Text { text: "每词"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
+                            RiButton {
+                                icon: Ri.repeat-one;
+                                text: root.repeat-count + " 遍";
+                                active: root.repeat-count > 1;
+                                btn-height: 26px;
+                                h-pad: 10px;
+                                clicked => { root.cycle-repeat(); }
+                            }
+                        }
+
+                        // 智能停顿模式切换与调节
+                        HorizontalLayout {
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Text { text: "停顿"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; width: 40px; }
+                            RiButton {
+                                icon: Ri.time;
+                                text: root.smart-pause ? "智能停顿" : "固定停顿";
+                                active: root.smart-pause;
+                                btn-height: 26px;
+                                h-pad: 10px;
+                                clicked => { root.toggle-smart-pause(); }
+                            }
+
+                            if root.smart-pause : HorizontalLayout {
+                                spacing: 4px;
+                                cross-axis-alignment: center;
+                                RiButton { icon: Ri.subtract; btn-height: 26px; h-pad: 6px; clicked => { root.step-smart-multiplier(-0.25); } }
+                                Text {
+                                    text: round(root.smart-multiplier * 100) / 100 + "x";
+                                    font-size: 12px; font-weight: 700; color: Theme.primary-text;
+                                    width: 44px; horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                RiButton { icon: Ri.add; btn-height: 26px; h-pad: 6px; clicked => { root.step-smart-multiplier(0.25); } }
+                            }
+
+                            if !root.smart-pause : HorizontalLayout {
+                                spacing: 4px;
+                                cross-axis-alignment: center;
+                                RiButton { icon: Ri.subtract; btn-height: 26px; h-pad: 6px; clicked => { root.step-fixed-pause(-500); } }
+                                Text {
+                                    text: (round(root.fixed-pause-ms / 100) / 10) + "s";
+                                    font-size: 12px; font-weight: 700; color: Theme.text-title;
+                                    width: 44px; horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                RiButton { icon: Ri.add; btn-height: 26px; h-pad: 6px; clicked => { root.step-fixed-pause(500); } }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            RiButton {
+                                icon: Ri.repeat;
+                                text: "循环";
+                                active: root.loop-list;
+                                btn-height: 26px;
+                                h-pad: 8px;
+                                clicked => { root.toggle-loop-list(); }
+                            }
+                        }
+
+                        Text {
+                            text: root.smart-pause
+                                ? "智能停顿：停顿时长 = 单词朗读时长 × 倍率 + 0.4s（长词自动多留跟读/听写时间）"
+                                : "固定停顿：每个单词朗读结束后固定等待设定秒数";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // 右侧：待读词表队列与播放控制
+            Rectangle {
+                horizontal-stretch: 3;
+                background: Theme.bg-subtle;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border-light;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    // 实时带读状态条
+                    if root.live-status != "" : Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: root.is-playing ? Theme.primary-soft : Theme.bg-card;
+                        border-width: 1px;
+                        border-color: root.is-playing ? Theme.primary-border : Theme.border-light;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            RiIcon {
+                                icon: root.is-playing ? Ri.volume : Ri.pause-circle;
+                                icon-size: 14px;
+                                icon-color: root.is-playing ? Theme.primary : Theme.text-muted;
+                            }
+                            Text {
+                                text: root.live-status;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: root.is-playing ? Theme.primary-text : Theme.text-secondary;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // 空状态
+                    if root.entries.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            RiIcon {
+                                icon: Ri.voiceprint;
+                                icon-size: 40px;
+                                icon-color: Theme.text-muted;
+                            }
+                            Text {
+                                text: "词表队列为空";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "请在左侧输入或导入单词，点击「开始带读」或「解析并更新词表」";
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    // 单词列表
+                    if root.entries.length > 0 : ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            for item in root.entries : Rectangle {
+                                height: 42px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                background: item.idx == root.current-index
+                                    ? Theme.amber-soft
+                                    : (row-touch.has-hover ? Theme.bg-hover : Theme.bg-card);
+                                border-color: item.idx == root.current-index
+                                    ? Theme.amber
+                                    : (row-touch.has-hover ? Theme.border-hover : Theme.border-light);
+                                animate background, border-color { duration: 120ms; easing: ease-out; }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    cross-axis-alignment: center;
+
+                                    Text {
+                                        text: (item.idx + 1) + ".";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: item.idx == root.current-index ? Theme.amber-text : Theme.text-muted;
+                                        width: 28px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.hide-words ? "••••••" : item.word;
+                                        font-size: 15px;
+                                        font-weight: item.idx == root.current-index ? 700 : 600;
+                                        color: item.idx == root.current-index ? Theme.amber-text : Theme.text-title;
+                                        vertical-alignment: center;
+                                    }
+                                    if item.note != "" : Text {
+                                        text: item.note;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if item.note == "" : Rectangle { horizontal-stretch: 1; }
+                                    RiIcon {
+                                        icon: Ri.volume;
+                                        icon-size: 14px;
+                                        icon-color: item.idx == root.current-index ? Theme.amber-text : Theme.text-muted;
+                                    }
+                                }
+                                row-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.jump-to-word(item.idx); }
+                                }
+                            }
+                        }
+                    }
+
+                    // 底部带读控制条
+                    Rectangle {
+                        height: 48px;
+                        background: Theme.bg-card;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            alignment: center;
+                            cross-axis-alignment: center;
+
+                            RiButton {
+                                icon: Ri.skip-back;
+                                text: "上一词";
+                                enabled: root.entries.length > 0;
+                                btn-height: 32px;
+                                clicked => { root.prev-word(); }
+                            }
+                            if !root.is-playing : RiButton {
+                                primary: true;
+                                icon: Ri.play;
+                                text: root.is-paused ? "继续带读" : "开始带读";
+                                btn-height: 34px;
+                                h-pad: 18px;
+                                clicked => { root.start-or-resume(); }
+                            }
+                            if root.is-playing : RiButton {
+                                primary: true;
+                                icon: Ri.pause;
+                                text: "暂停带读";
+                                btn-height: 34px;
+                                h-pad: 18px;
+                                clicked => { root.pause-read(); }
+                            }
+                            RiButton {
+                                icon: Ri.close;
+                                text: "停止";
+                                enabled: root.is-playing || root.is-paused;
+                                btn-height: 32px;
+                                clicked => { root.stop-read(); }
+                            }
+                            RiButton {
+                                icon: Ri.skip-forward;
+                                text: "下一词";
+                                enabled: root.entries.length > 0;
+                                btn-height: 32px;
+                                clicked => { root.next-word(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

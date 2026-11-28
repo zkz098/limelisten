@@ -1,16 +1,17 @@
 import { Slider, ListView } from "std-widgets.slint";
 import "./assets/remixicon.ttf";
 import {
-    Theme, Ri, MediaRow, ChapterRow, WordCell,
+    Theme, Ri, MediaRow, ChapterRow, WordCell, WordListEntry,
     WhisperBuildRow, ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow
 } from "theme.slint";
 import { RiButton, RiIcon, NavItem, AudioVisualizer, SubtitleStage } from "components.slint";
 import { ExerciseView } from "exercise_view.slint";
 import { SettingsPage } from "settings_view.slint";
+import { WordReadView } from "word_read_view.slint";
 import { AboutModal, ExerciseModal } from "modals.slint";
 
 export {
-    MediaRow, ChapterRow, WordCell, WhisperBuildRow,
+    MediaRow, ChapterRow, WordCell, WordListEntry, WhisperBuildRow,
     ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow
 }
 
@@ -78,6 +79,21 @@ export component MainWindow inherits Window {
     in-out property <bool> tts-downloading: false;
     in-out property <string> tts-download-status: "";
 
+    // ---- 单词带读页面状态 ----
+    in-out property <string> wr-input-text: "";
+    in-out property <[WordListEntry]> wr-entries: [];
+    in-out property <int> wr-current-index: -1;
+    in-out property <bool> wr-is-playing: false;
+    in-out property <bool> wr-is-paused: false;
+    in-out property <string> wr-live-status: "";
+    in-out property <float> wr-read-speed: 0.95;
+    in-out property <int> wr-repeat-count: 1;
+    in-out property <bool> wr-smart-pause: true;
+    in-out property <float> wr-smart-multiplier: 1.5;
+    in-out property <int> wr-fixed-pause-ms: 1500;
+    in-out property <bool> wr-loop-list: false;
+    in-out property <bool> wr-hide-words: false;
+
     // ---- 关于模态框与自更新 ----
     in-out property <bool> show-about-modal: false;
     in-out property <string> app-version: "0.2.0";
@@ -144,6 +160,23 @@ export component MainWindow inherits Window {
     callback download-tts();
     callback import-limeword();
     callback export-limeword();
+
+    callback wr-parse-input();
+    callback wr-import-file();
+    callback wr-extract-from-subtitles();
+    callback wr-clear-input();
+    callback wr-start-or-resume();
+    callback wr-pause();
+    callback wr-stop();
+    callback wr-prev-word();
+    callback wr-next-word();
+    callback wr-jump-to-word(int);
+    callback wr-step-speed(float);
+    callback wr-cycle-repeat();
+    callback wr-toggle-smart-pause();
+    callback wr-step-smart-multiplier(float);
+    callback wr-step-fixed-pause(int);
+    callback wr-toggle-loop-list();
 
     callback switch-main-tab(int);
     callback open-exercise-modal();
@@ -262,6 +295,13 @@ export component MainWindow inherits Window {
                     active: !root.show-bench-modal && root.main-tab == 2;
                     compact: root.rail-compact;
                     clicked => { root.show-bench-modal = false; root.main-tab = 2; }
+                }
+                NavItem {
+                    icon: Ri.voiceprint;
+                    label: "单词带读";
+                    active: !root.show-bench-modal && root.main-tab == 3;
+                    compact: root.rail-compact;
+                    clicked => { root.show-bench-modal = false; root.main-tab = 3; }
                 }
 
                 Rectangle { height: 8px; }
@@ -431,7 +471,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
 
                 // 左侧上下文抽屉：章节 / 媒体库
-                if !root.exercise-presentation-mode : Rectangle {
+                if !root.exercise-presentation-mode && root.main-tab != 3 : Rectangle {
                     width: root.compact-window ? 236px : (root.compact-toolbar ? 268px : 310px);
                     background: Theme.bg-card;
                     border-radius: 12px;
@@ -703,7 +743,7 @@ export component MainWindow inherits Window {
                             spacing: 12px;
 
                             // 舞台顶部上下文操作条（仅在需要时显示，无冗余视图Tab）
-                            if !root.exercise-presentation-mode && root.main-tab != 1 : HorizontalLayout {
+                            if !root.exercise-presentation-mode && root.main-tab != 1 && root.main-tab != 3 : HorizontalLayout {
                                 height: 30px;
                                 spacing: 8px;
                                 cross-axis-alignment: center;
@@ -738,7 +778,7 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            if !root.exercise-presentation-mode && root.main-tab != 1 : Rectangle { height: 1px; background: Theme.border-light; }
+                            if !root.exercise-presentation-mode && root.main-tab != 1 && root.main-tab != 3 : Rectangle { height: 1px; background: Theme.border-light; }
 
                             if !root.exercise-presentation-mode && root.main-tab == 0 : SubtitleStage {
                                 vertical-stretch: 1;
@@ -800,8 +840,46 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            if !root.exercise-presentation-mode && root.main-tab == 3 : WordReadView {
+                                vertical-stretch: 1;
+                                input-text <=> root.wr-input-text;
+                                entries: root.wr-entries;
+                                current-index: root.wr-current-index;
+                                is-playing: root.wr-is-playing;
+                                is-paused: root.wr-is-paused;
+                                live-status: root.wr-live-status;
+                                tts-ready: root.tts-ready;
+                                tts-voice-label: root.tts-voice-label;
+                                has-subtitles: root.has-subtitles;
+                                read-speed: root.wr-read-speed;
+                                repeat-count: root.wr-repeat-count;
+                                smart-pause: root.wr-smart-pause;
+                                smart-multiplier: root.wr-smart-multiplier;
+                                fixed-pause-ms: root.wr-fixed-pause-ms;
+                                loop-list: root.wr-loop-list;
+                                hide-words <=> root.wr-hide-words;
+                                parse-input => { root.wr-parse-input(); }
+                                import-file => { root.wr-import-file(); }
+                                extract-from-subtitles => { root.wr-extract-from-subtitles(); }
+                                clear-input => { root.wr-clear-input(); }
+                                start-or-resume => { root.wr-start-or-resume(); }
+                                pause-read => { root.wr-pause(); }
+                                stop-read => { root.wr-stop(); }
+                                prev-word => { root.wr-prev-word(); }
+                                next-word => { root.wr-next-word(); }
+                                jump-to-word(idx) => { root.wr-jump-to-word(idx); }
+                                cycle-voice => { root.cycle-tts-voice(); }
+                                open-tts-settings => { root.open-bench-modal(); }
+                                step-speed(d) => { root.wr-step-speed(d); }
+                                cycle-repeat => { root.wr-cycle-repeat(); }
+                                toggle-smart-pause => { root.wr-toggle-smart-pause(); }
+                                step-smart-multiplier(d) => { root.wr-step-smart-multiplier(d); }
+                                step-fixed-pause(d) => { root.wr-step-fixed-pause(d); }
+                                toggle-loop-list => { root.wr-toggle-loop-list(); }
+                            }
+
                             // 下一句预览条
-                            if !root.exercise-presentation-mode && root.main-tab != 1 : Rectangle {
+                            if !root.exercise-presentation-mode && root.main-tab != 1 && root.main-tab != 3 : Rectangle {
                                 height: 42px;
                                 background: Theme.bg-subtle;
                                 border-radius: 8px;
@@ -844,7 +922,7 @@ export component MainWindow inherits Window {
                     }
 
                     // 常规底部播放控制底座
-                    if !root.exercise-presentation-mode : Rectangle {
+                    if !root.exercise-presentation-mode && root.main-tab != 3 : Rectangle {
                         height: root.compact-window ? 88px : 98px;
                         background: Theme.bg-card;
                         border-radius: 12px;
