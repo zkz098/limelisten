@@ -7,11 +7,13 @@ use std::path::Path;
 
 pub mod decode;
 pub mod engine;
+pub mod oneshot;
 pub mod render;
 pub mod resample;
 pub mod stretch;
 
 pub use engine::{Engine, Shared};
+pub use oneshot::OneShotPlayer;
 pub use render::{render, write_wav, RenderOptions};
 
 /// 音频文件基本信息。

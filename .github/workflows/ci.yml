@@ -102,11 +102,11 @@ jobs:
       # 显式列出所有 workspace 成员，由 `cargo warden ci-parity` 校验无遗漏
       - name: Run unit & integration tests (Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum cargo test --locked -p lime-analyze -p lime-app -p lime-asr -p lime-audio -p lime-core -p lime-store -p xtask --all-targets --verbose
+        run: xvfb-run --auto-servernum cargo test --locked -p lime-analyze -p lime-app -p lime-asr -p lime-audio -p lime-core -p lime-store -p lime-tts -p xtask --all-targets --verbose
 
       - name: Run unit & integration tests (Windows)
         if: runner.os != 'Linux'
-        run: cargo test --locked -p lime-analyze -p lime-app -p lime-asr -p lime-audio -p lime-core -p lime-store -p xtask --all-targets --verbose
+        run: cargo test --locked -p lime-analyze -p lime-app -p lime-asr -p lime-audio -p lime-core -p lime-store -p lime-tts -p xtask --all-targets --verbose
 
   audit:
     name: Dependency Audit

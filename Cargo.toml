@@ -33,6 +33,8 @@ hound = "3.5"
 zstd = { version = "0.14", default-features = false }
 quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
+ndarray = "0.17"
 
 [profile.release]
 lto = "thin"

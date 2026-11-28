@@ -10,6 +10,7 @@ roots = [
     "crates/lime-audio/src",
     "crates/lime-core/src",
     "crates/lime-store/src",
+    "crates/lime-tts/src",
     "xtask/src",
 ]
 forbid_imports = ["gui"]
@@ -26,7 +27,7 @@ allow = []
 
 [[dag.workspace.layers]]
 name = "engine"
-crates = ["lime-analyze", "lime-audio", "lime-store"]
+crates = ["lime-analyze", "lime-audio", "lime-store", "lime-tts"]
 allow = ["domain"]
 
 [[dag.workspace.layers]]

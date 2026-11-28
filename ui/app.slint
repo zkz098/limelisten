@@ -1,4 +1,5 @@
 import { VerticalBox, HorizontalBox, Button, Slider, ScrollView, ListView, TextEdit, LineEdit } from "std-widgets.slint";
+import { TtsEngineCard } from "tts_panel.slint";
 import "./assets/remixicon.ttf";
 
 global Ri {
@@ -615,6 +616,12 @@ export component MainWindow inherits Window {
     in-out property <string> whisper-status: "";
     in-out property <[WhisperBuildRow]> whisper-builds: [];
 
+    // ---- 单词带读（Kokoro-82M 本地 TTS） ----
+    in-out property <bool> word-read-mode: false; in-out property <bool> tts-installed: false; in-out property <bool> tts-ready: false;
+    in-out property <string> tts-status: ""; in-out property <string> tts-voice: "af_heart";
+    in-out property <string> tts-voice-label: "Heart (美音女声·推荐)";
+    in-out property <bool> tts-downloading: false; in-out property <string> tts-download-status: "";
+
     // ---- 关于模态框与自更新 ----
     in-out property <bool> show-about-modal: false;
     in-out property <string> app-version: "0.1.7";
@@ -677,6 +684,7 @@ export component MainWindow inherits Window {
     callback export-subtitles(string); // "srt", "lrc", "txt"
     callback click-word(int);
     callback toggle-transcript(); // 隐藏 / 显示听力原文
+    callback toggle-word-read(); callback cycle-tts-voice(); callback download-tts(); callback import-limeword(); callback export-limeword();
 
     // 试题相关回调
     callback switch-main-tab(int);
@@ -1285,13 +1293,8 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
 
-                            if root.main-tab != 1 : RiButton {
-                                icon: root.show-transcript ? Ri.eye-off : Ri.eye;
-                                icon-size: 14px;
-                                text: root.show-transcript ? "隐藏原文" : "显示原文";
-                                btn-height: 24px;
-                                clicked => { root.toggle-transcript(); }
-                            }
+                            if root.main-tab != 1 : RiButton { icon: Ri.volume; icon-size: 14px; text: root.word-read-mode ? "单词带读 ✓" : "单词带读"; btn-height: 24px; clicked => { root.toggle-word-read(); } }
+                            if root.main-tab != 1 : RiButton { icon: root.show-transcript ? Ri.eye-off : Ri.eye; icon-size: 14px; text: root.show-transcript ? "隐藏原文" : "显示原文"; btn-height: 24px; clicked => { root.toggle-transcript(); } }
                         }
 
                         if !root.exercise-presentation-mode : Rectangle { height: 1px; background: #f1f5f9; }
@@ -1738,6 +1741,15 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+
+                TtsEngineCard {
+                    installed: root.tts-installed; ready: root.tts-ready; has-subtitles: root.has-subtitles; status-text: root.tts-status; voice-label: root.tts-voice-label;
+                    downloading: root.tts-downloading; download-status: root.tts-download-status;
+                    card-bg: root.tts-ready ? #f0fdf4 : #fff7ed; card-border: root.tts-ready ? #bbf7d0 : #fed7aa;
+                    title-color: #0f172a; status-color: root.tts-ready ? #15803d : #9a3412;
+                    voice-hover-bg: #dcfce7; dl-prog-bg: #e0f2fe; dl-prog-text: #0284c7; dl-btn-bg: #ea580c; dl-btn-hover-bg: #9a3412;
+                    cycle-voice => { root.cycle-tts-voice(); } download => { root.download-tts(); } import-limeword => { root.import-limeword(); } export-limeword => { root.export-limeword(); }
                 }
 
                 // 模型列表

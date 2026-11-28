@@ -17,6 +17,8 @@ lime-audio = { path = "../lime-audio" }
 lime-analyze = { path = "../lime-analyze" }
 lime-asr = { path = "../lime-asr" }
 lime-store = { path = "../lime-store" }
+lime-tts = { path = "../lime-tts" }
+zip.workspace = true
 slint.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true

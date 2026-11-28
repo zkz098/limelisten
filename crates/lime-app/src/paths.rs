@@ -372,6 +372,127 @@ pub fn whisper_build_installed(id: &str) -> bool {
         .is_file()
 }
 
+// ---------------------------------------------------------------------------
+// 本地 TTS（Kokoro-82M + ONNX Runtime）：绿色便携路径与一键下载配置
+// ---------------------------------------------------------------------------
+
+/// TTS 运行时动态库目录：`<产品根>/tools/tts`
+pub fn tts_tools_dir() -> PathBuf {
+    let d = product_root().join("tools").join("tts");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// TTS 模型存放目录：`<产品根>/models/tts`
+pub fn tts_models_dir() -> PathBuf {
+    let d = product_root().join("models").join("tts");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+#[cfg(windows)]
+pub const ORT_DYLIB_NAME: &str = "onnxruntime.dll";
+#[cfg(not(windows))]
+pub const ORT_DYLIB_NAME: &str = "libonnxruntime.so";
+
+pub const KOKORO_MODEL_FILENAME: &str = "kokoro-v1.0.int8.onnx";
+pub const KOKORO_VOICES_FILENAME: &str = "voices-v1.0.bin";
+
+pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
+    let rel = format!("tools/tts/{ORT_DYLIB_NAME}");
+    candidates(&rel).into_iter().find(|c| c.is_file())
+}
+
+pub fn find_tts_model() -> Option<PathBuf> {
+    for name in [
+        KOKORO_MODEL_FILENAME,
+        "kokoro-v1.0.onnx",
+        "model_quantized.onnx",
+    ] {
+        let rel = format!("models/tts/{name}");
+        for c in candidates(&rel) {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_tts_voices() -> Option<PathBuf> {
+    for name in [KOKORO_VOICES_FILENAME, "af_heart.bin"] {
+        let rel = format!("models/tts/{name}");
+        for c in candidates(&rel) {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+pub fn tts_installed() -> bool {
+    find_onnxruntime_dylib().is_some() && find_tts_model().is_some() && find_tts_voices().is_some()
+}
+
+/// 扫描 `models/tts/` 下的所有 `.limeword` 预推理词库包。
+pub fn find_limeword_packs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for base in [product_root(), project_root(), exe_dir()] {
+        let dir = base.join("models").join("tts");
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("limeword"))
+                && seen.insert(p.clone())
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 只要本地 ONNX 引擎就绪或存在 `.limeword` 预推理词库，即可启用单词带读。
+pub fn tts_ready() -> bool {
+    tts_installed() || !find_limeword_packs().is_empty()
+}
+
+#[cfg(windows)]
+pub const ORT_ARCHIVE_URLS: &[&str] = &[
+    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+    "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl",
+];
+#[cfg(not(windows))]
+pub const ORT_ARCHIVE_URLS: &[&str] = &[
+    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+    "https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+];
+
+#[cfg(windows)]
+pub const ORT_ARCHIVE_BYTES: u64 = 16_698_767;
+#[cfg(not(windows))]
+pub const ORT_ARCHIVE_BYTES: u64 = 27_780_211;
+
+pub const KOKORO_MODEL_URLS: &[&str] = &[
+    "https://hf-mirror.com/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
+    "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
+];
+pub const KOKORO_MODEL_BYTES: u64 = 92_000_000;
+
+pub const KOKORO_VOICES_URLS: &[&str] = &[
+    "https://v6.gh-proxy.org/https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+];
+pub const KOKORO_VOICES_BYTES: u64 = 28_000_000;
+
 /// 缓存/数据目录（分析中间产物：16k wav、whisper json）
 pub fn data_dir() -> PathBuf {
     let d = product_root().join("data");

@@ -14,9 +14,11 @@
 //! 默认（无参数）：启动 Slint 图形界面。
 
 mod cli;
+mod download;
 mod exercise_sync;
 mod gui;
 mod paths;
+mod tts;
 mod updater;
 mod window_fit;
 
@@ -127,6 +129,21 @@ fn main() -> anyhow::Result<()> {
             println!("{}", gui::tool_info());
             Ok(())
         }
+        Some("--build-limeword") => {
+            let input = args.get(1).expect(
+                "用法: limelisten --build-limeword <输入(.txt|.limed)> <输出.limeword> [音色id]",
+            );
+            let output = args.get(2).expect(
+                "用法: limelisten --build-limeword <输入(.txt|.limed)> <输出.limeword> [音色id]",
+            );
+            let voice = args
+                .get(3)
+                .map(|s| s.as_str())
+                .unwrap_or(lime_tts::DEFAULT_VOICE_ID);
+            let count = tts::build_limeword_pack(Path::new(input), Path::new(output), voice, 0.95)?;
+            println!("已生成 .limeword 词库: {output}（共 {count} 词）");
+            Ok(())
+        }
         // limelisten <音频|limed>：直接带着文件启动（也方便系统“打开方式”）
         Some(p) if !p.starts_with("--") && Path::new(p).is_file() => {
             gui::run_with(Some(std::path::PathBuf::from(p)))
@@ -140,6 +157,7 @@ fn main() -> anyhow::Result<()> {
                  --transcribe <音频> [句数]  只跑 ASR 链路\n\
                  --limed <音频>              预切分与转译并打包为同名 .limed 缓存\n\
                  --show-limed <limed文件>    查看 .limed 缓存内容\n\
+                 --build-limeword <输入> <输出.limeword> [音色]  预推理生成离线带读词库\n\
                  --chapters <音频>           打印本地库两级章节树（核对章节顺序）\n\
                  --bench [音频]              Whisper 转写性能测速 (3:1 标准与防卡死熔断)\n\
                  --playtest <音频>           播放引擎自测\n\

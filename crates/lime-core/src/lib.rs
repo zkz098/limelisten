@@ -10,6 +10,8 @@ pub enum Error {
     Decode(String),
     #[error("asr: {0}")]
     Asr(String),
+    #[error("tts: {0}")]
+    Tts(String),
     #[error("store: {0}")]
     Store(String),
     #[error("limed: {0}")]

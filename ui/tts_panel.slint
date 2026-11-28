@@ -1,0 +1,125 @@
+export component TtsEngineCard inherits Rectangle {
+    in property <bool> installed;
+    in property <bool> ready;
+    in property <bool> has-subtitles;
+    in property <string> status-text;
+    in property <string> voice-label;
+    in property <bool> downloading;
+    in property <string> download-status;
+    in property <color> card-bg;
+    in property <color> card-border;
+    in property <color> title-color;
+    in property <color> status-color;
+    in property <color> voice-hover-bg;
+    in property <color> dl-prog-bg;
+    in property <color> dl-prog-text;
+    in property <color> dl-btn-bg;
+    in property <color> dl-btn-hover-bg;
+
+    callback cycle-voice();
+    callback download();
+    callback import-limeword();
+    callback export-limeword();
+
+    background: root.card-bg;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.card-border;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: "单词带读引擎 (Kokoro-82M 本地 ONNX)";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.title-color;
+                }
+                Text {
+                    text: root.status-text;
+                    font-size: 11px;
+                    color: root.status-color;
+                    overflow: elide;
+                }
+            }
+
+            if root.installed : Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: voice-touch.has-hover ? root.voice-hover-bg : #ffffff;
+                border-width: 1px;
+                border-color: root.card-border;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text { text: root.voice-label; font-size: 11px; font-weight: 600; color: root.status-color; vertical-alignment: center; }
+                }
+                voice-touch := TouchArea { mouse-cursor: pointer; clicked => { root.cycle-voice(); } }
+            }
+
+            if root.downloading : Rectangle {
+                width: 190px;
+                height: 24px;
+                border-radius: 6px;
+                background: root.dl-prog-bg;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    alignment: center;
+                    Text { text: root.download-status; font-size: 11px; font-weight: 600; color: root.dl-prog-text; vertical-alignment: center; overflow: elide; }
+                }
+            }
+
+            if !root.installed && !root.downloading : Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: dl-touch.has-hover ? root.dl-btn-hover-bg : root.dl-btn-bg;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text { text: "一键下载 (~130MB)"; font-size: 11px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                }
+                dl-touch := TouchArea { mouse-cursor: pointer; clicked => { root.download(); } }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: imp-touch.has-hover ? root.voice-hover-bg : #ffffff;
+                border-width: 1px;
+                border-color: root.card-border;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text { text: "导入 .limeword 词库"; font-size: 11px; font-weight: 600; color: root.title-color; vertical-alignment: center; }
+                }
+                imp-touch := TouchArea { mouse-cursor: pointer; clicked => { root.import-limeword(); } }
+            }
+
+            if root.installed && root.has-subtitles && !root.downloading : Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: exp-touch.has-hover ? root.voice-hover-bg : #ffffff;
+                border-width: 1px;
+                border-color: root.card-border;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text { text: "预推理导出当前字幕 .limeword"; font-size: 11px; font-weight: 600; color: root.status-color; vertical-alignment: center; }
+                }
+                exp-touch := TouchArea { mouse-cursor: pointer; clicked => { root.export-limeword(); } }
+            }
+        }
+    }
+}

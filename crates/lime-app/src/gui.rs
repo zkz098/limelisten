@@ -355,74 +355,6 @@ fn refresh_whisper_ui(ui: &MainWindow, state: &mut GuiState) {
     }
 }
 
-/// 用系统自带的 curl.exe 下载单个 URL 到 `dest`，期间按 `expected_bytes` 回报进度。
-///
-/// 成功时 `dest` 已是一个至少 1 MB 的完整文件；失败不清场，由调用方决定删除或重试。
-fn curl_download(
-    url: &str,
-    dest: &Path,
-    expected_bytes: u64,
-    mut on_progress: impl FnMut(f32, String),
-) -> Result<(), String> {
-    let mut cmd = std::process::Command::new("curl.exe");
-    cmd.arg("-L")
-        .arg("-k")
-        .arg("--fail")
-        .arg("--retry")
-        .arg("2")
-        .arg("--connect-timeout")
-        .arg("20")
-        .arg("-o")
-        .arg(dest)
-        .arg(url);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    cmd.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    let start = std::time::Instant::now();
-    let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {e}"))?;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(format!("curl 退出代码 {:?}", status.code()));
-                }
-                let len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-                return if len >= 1024 * 1024 {
-                    Ok(())
-                } else {
-                    Err("下载文件异常 (体积过小)".into())
-                };
-            }
-            Ok(None) => {
-                let cur = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-                let prog = (cur as f64 / expected_bytes as f64).clamp(0.02, 0.99) as f32;
-                let elapsed = start.elapsed().as_secs_f64().max(0.1);
-                let speed = (cur as f64 / 1_048_576.0) / elapsed;
-                on_progress(
-                    prog,
-                    format!(
-                        "{:.0}% ({:.1}MB/{:.1}MB, {:.1}MB/s)",
-                        prog * 100.0,
-                        cur as f64 / 1_048_576.0,
-                        expected_bytes as f64 / 1_048_576.0,
-                        speed
-                    ),
-                );
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
 fn run_model_download(tx: Sender<Msg>, spec: String) {
     let Some(meta) = paths::get_spec_meta(&spec) else {
         let _ = tx.send(Msg::DownloadDone {
@@ -451,13 +383,18 @@ fn run_model_download(tx: Sender<Msg>, spec: String) {
 
         let spec_for_cb = spec.clone();
         let tx_cb = tx.clone();
-        let result = curl_download(url, &temp_path, meta.size_bytes, |progress, status_text| {
-            let _ = tx_cb.send(Msg::DownloadProgress {
-                spec: spec_for_cb.clone(),
-                progress,
-                status_text,
-            });
-        });
+        let result = crate::download::curl_download(
+            url,
+            &temp_path,
+            meta.size_bytes,
+            |progress, status_text| {
+                let _ = tx_cb.send(Msg::DownloadProgress {
+                    spec: spec_for_cb.clone(),
+                    progress,
+                    status_text,
+                });
+            },
+        );
 
         match result {
             Ok(()) => {
@@ -508,13 +445,18 @@ fn run_whisper_download(tx: Sender<Msg>, id: String) {
     for url in meta.urls {
         let id_for_cb = id.clone();
         let tx_cb = tx.clone();
-        let result = curl_download(url, &zip_path, meta.size_bytes, |progress, status_text| {
-            let _ = tx_cb.send(Msg::WhisperDownloadProgress {
-                id: id_for_cb.clone(),
-                progress,
-                status_text,
-            });
-        });
+        let result = crate::download::curl_download(
+            url,
+            &zip_path,
+            meta.size_bytes,
+            |progress, status_text| {
+                let _ = tx_cb.send(Msg::WhisperDownloadProgress {
+                    id: id_for_cb.clone(),
+                    progress,
+                    status_text,
+                });
+            },
+        );
         match result {
             Ok(()) => {
                 ok = true;
@@ -1282,18 +1224,40 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         });
     }
 
-    // ---------------- 点击字幕词跳转 ----------------
+    // ---------------- 点击字幕词跳转 / 单词带读 ----------------
+    let tts_ctrl = crate::tts::TtsController::spawn(ui.as_weak());
+    crate::tts::wire_tts(&ui, &tts_ctrl);
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        let tts_ctrl_exp = tts_ctrl.clone();
+        ui.on_export_limeword(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let stem = st
+                .core
+                .as_ref()
+                .and_then(|c| c.path.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("vocab");
+            tts_ctrl_exp.export_limeword_from_words(&ui, &st.current_words, stem);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let tts_ctrl = tts_ctrl.clone();
         ui.on_click_word(move |idx| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let st = state.borrow();
             if let Some(w) = st.current_words.get(idx.max(0) as usize) {
-                if let Some(eng) = st.engine.as_ref() {
-                    eng.seek_ms(w.start_ms);
-                }
-                ui.set_position(w.start_ms as f32);
+                crate::tts::handle_word_click(
+                    &ui,
+                    st.engine.as_ref(),
+                    &tts_ctrl,
+                    w.start_ms,
+                    &w.text,
+                );
             }
         });
     }
