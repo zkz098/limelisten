@@ -1144,14 +1144,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let state = state.clone();
         ui.on_select_chapter(move |idx| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if idx < 0 {
-                return;
-            }
-            ui.set_current(idx);
-            let st = state.borrow();
-            if let Some((a, b)) = st.range(idx as usize) {
-                apply_range(&st, &ui, a, b);
-            }
+            select_chapter_row(&ui, &mut state.borrow_mut(), idx);
         });
     }
 
@@ -2021,10 +2014,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                 if let Some(mid) = media_id {
                     let _ = store.borrow().save_exercises(mid, &parsed);
                 }
-                st.exercises = parsed;
-                st.user_answers.clear();
-                st.exercise_submitted = false;
-                refresh_exercise_ui(&ui, &st);
+                apply_imported_exercises(&ui, &mut st, parsed);
             }
             ui.set_show_exercise_modal(false);
             ui.set_exercise_import_error("".into());
@@ -3285,24 +3275,21 @@ fn refresh_exercise_ui(ui: &MainWindow, st: &GuiState) {
     }
     ui.set_has_exercises(true);
 
-    let cur_mat_ord = st.active_material_ordinal;
-    let cur_mat = st
-        .active_question_num
-        .and_then(|q_num| {
-            st.exercises
-                .iter()
-                .find(|m| m.questions.iter().any(|q| q.num == q_num))
-        })
-        .or_else(|| {
-            st.exercises
-                .iter()
-                .find(|m| m.material_ordinal == cur_mat_ord)
-        })
-        .or_else(|| st.exercises.first());
-
-    let Some(mat) = cur_mat else {
+    let Some(mat) = crate::exercise_sync::resolve_material_for_ui(
+        &st.exercises,
+        st.active_material_ordinal,
+        st.active_question_num,
+    ) else {
         ui.set_current_exercises(ModelRc::new(VecModel::default()));
-        ui.set_current_exercise_material_title("".into());
+        ui.set_current_exercise_material_title(
+            if st.active_material_ordinal == 0 {
+                lime_core::INTRO_TITLE
+            } else {
+                ""
+            }
+            .into(),
+        );
+        ui.set_exercise_submitted(st.exercise_submitted);
         return;
     };
 
@@ -3318,16 +3305,9 @@ fn refresh_exercise_ui(ui: &MainWindow, st: &GuiState) {
             let opts: Vec<QuestionOptionItem> = q
                 .options
                 .iter()
-                .map(|opt_str| {
-                    let key = opt_str
-                        .chars()
-                        .find(|c| c.is_ascii_alphabetic())
-                        .map(|c| c.to_ascii_uppercase().to_string())
-                        .unwrap_or_else(|| "A".to_string());
-                    QuestionOptionItem {
-                        key: key.into(),
-                        text: opt_str.clone().into(),
-                    }
+                .map(|opt_str| QuestionOptionItem {
+                    key: crate::exercise_sync::extract_option_key(opt_str).into(),
+                    text: opt_str.clone().into(),
                 })
                 .collect();
 
@@ -3346,22 +3326,42 @@ fn refresh_exercise_ui(ui: &MainWindow, st: &GuiState) {
     ui.set_current_exercises(ModelRc::new(VecModel::from(rows)));
 }
 
+fn select_chapter_row(ui: &MainWindow, st: &mut GuiState, idx: i32) {
+    if idx < 0 {
+        return;
+    }
+    ui.set_current(idx);
+    if let Some((a, b)) = st.range(idx as usize) {
+        apply_range(st, ui, a, b);
+        update_exercise_sync(ui, st, a);
+    }
+}
+
+fn apply_imported_exercises(ui: &MainWindow, st: &mut GuiState, parsed: Vec<MaterialExercise>) {
+    st.exercises = parsed;
+    st.user_answers.clear();
+    st.exercise_submitted = false;
+    let pos_ms = st
+        .engine
+        .as_ref()
+        .map(|e| e.shared().pos_ms())
+        .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
+    update_exercise_sync(ui, st, pos_ms);
+    refresh_exercise_ui(ui, st);
+}
+
 fn update_exercise_sync(ui: &MainWindow, st: &mut GuiState, pos_ms: u64) {
+    let Some(core) = st.core.as_ref().filter(|c| !c.chapters.is_empty()) else {
+        return;
+    };
     if st.exercises.is_empty() {
         return;
     }
-
-    let Some(core) = st.core.as_ref() else { return };
-    if core.chapters.is_empty() {
-        return;
-    }
-
     let (mat_ord, q_num) = crate::exercise_sync::resolve_exercise_sync(
         &core.chapters,
         pos_ms,
         st.active_material_ordinal,
     );
-
     if mat_ord != st.active_material_ordinal || q_num != st.active_question_num {
         st.active_material_ordinal = mat_ord;
         st.active_question_num = q_num;

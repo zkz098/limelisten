@@ -71,7 +71,10 @@ impl ExerciseParser {
         )).unwrap();
 
         // 题干行，例如: "1. What is the woman doing?", "第 2 题: ...", "3、..."
-        let re_stem = Regex::new(r"^(?:第\s*)?(\d+)[\.、\s\)\:\-]+\s*(.+)$").unwrap();
+        // 要求题号后必须有标点分隔符（或为“第 N 题”），避免将年份/数量（如 "2026 年..."、"15 分钟"）误判为题号
+        let re_stem =
+            Regex::new(r"^(?:第\s*(\d+)\s*题[\.、\s\)\:\-]*|(\d+)\s*[\.、\)\:\-]+)\s*(.+)$")
+                .unwrap();
 
         // 答案行，例如: "答案: A", "Key: B", "[答案] C", "Answer: A"
         let re_answer =
@@ -106,7 +109,8 @@ impl ExerciseParser {
              cur_ans: &mut Option<String>,
              cur_expl: &mut Option<String>,
              questions: &mut Vec<ExerciseQuestion>,
-             end_ans_map: &HashMap<u32, String>| {
+             end_ans_map: &HashMap<u32, String>,
+             last_seen_q_num: &mut Option<u32>| {
                 if let Some(num) = *cur_num {
                     if !cur_stem.is_empty() {
                         let mut q =
@@ -117,6 +121,9 @@ impl ExerciseParser {
                         }
                         if let Some(e) = cur_expl.take() {
                             q.explanation = Some(e.trim().to_string());
+                        }
+                        if !q.options.is_empty() {
+                            *last_seen_q_num = Some(num);
                         }
                         questions.push(q);
                     }
@@ -161,6 +168,7 @@ impl ExerciseParser {
                     &mut cur_q_expl,
                     &mut cur_questions,
                     &end_answers,
+                    &mut last_seen_q_num,
                 );
 
                 if !cur_questions.is_empty() {
@@ -204,9 +212,15 @@ impl ExerciseParser {
 
             // 5. 题干行
             if let Some(cap) = re_stem.captures(line) {
-                if let (Some(num_m), Some(stem_m)) = (cap.get(1), cap.get(2)) {
+                if let (Some(num_m), Some(stem_m)) = (cap.get(1).or_else(|| cap.get(2)), cap.get(3))
+                {
                     if let Ok(num) = num_m.as_str().parse::<u32>() {
-                        if Self::should_stop_at_question(mode, last_seen_q_num, num) {
+                        let effective_last = if cur_q_num.is_some() && !cur_q_opts.is_empty() {
+                            cur_q_num
+                        } else {
+                            last_seen_q_num
+                        };
+                        if Self::should_stop_at_question(mode, effective_last, num) {
                             break;
                         }
                         // 保存上一题
@@ -218,8 +232,8 @@ impl ExerciseParser {
                             &mut cur_q_expl,
                             &mut cur_questions,
                             &end_answers,
+                            &mut last_seen_q_num,
                         );
-                        last_seen_q_num = Some(num);
                         cur_q_num = Some(num);
                         cur_q_stem = stem_m.as_str().to_string();
                     }
@@ -248,6 +262,7 @@ impl ExerciseParser {
             &mut cur_q_expl,
             &mut cur_questions,
             &end_answers,
+            &mut last_seen_q_num,
         );
 
         if !cur_questions.is_empty() {
@@ -258,6 +273,8 @@ impl ExerciseParser {
             };
             groups.push((title, cur_questions));
         }
+
+        Self::strip_leading_intro_items(&mut groups);
 
         if groups.is_empty() {
             return Vec::new();
@@ -312,6 +329,67 @@ impl ExerciseParser {
             || line.contains("听下面几段材料")
             || line.contains("听下面5段对话或独白"))
             && !line.contains("回答第")
+    }
+
+    /// 清理出现在第一道正式题目之前的引言、考前注意事项、试音例题等非试题条目。
+    /// 若全卷均无选项（纯题干列表），则不做裁剪以保持兼容。
+    fn strip_leading_intro_items(groups: &mut Vec<(String, Vec<ExerciseQuestion>)>) {
+        let has_optioned = groups
+            .iter()
+            .flat_map(|(_, qs)| qs.iter())
+            .any(|q| !q.options.is_empty());
+        if !has_optioned {
+            return;
+        }
+
+        let has_positive_optioned = groups
+            .iter()
+            .flat_map(|(_, qs)| qs.iter())
+            .any(|q| q.num >= 1 && !q.options.is_empty());
+
+        let mut seen_real_question = false;
+        for (_, questions) in groups.iter_mut() {
+            if seen_real_question {
+                break;
+            }
+            let mut keep_from = 0;
+            for (idx, q) in questions.iter().enumerate() {
+                let is_leading_intro = q.options.is_empty()
+                    || (q.num == 0 && has_positive_optioned)
+                    || Self::is_intro_or_sample_stem(&q.stem);
+                if !is_leading_intro {
+                    seen_real_question = true;
+                    break;
+                }
+                keep_from = idx + 1;
+            }
+            if keep_from > 0 {
+                questions.drain(0..keep_from);
+            }
+        }
+        groups.retain(|(_, qs)| !qs.is_empty());
+    }
+
+    fn is_intro_or_sample_stem(stem: &str) -> bool {
+        let s = stem.trim();
+        let prefixes = [
+            "例:",
+            "例：",
+            "例题:",
+            "例题：",
+            "试音:",
+            "试音：",
+            "引言:",
+            "引言：",
+        ];
+        if prefixes.iter().any(|p| s.starts_with(p)) {
+            return true;
+        }
+        s.starts_with("听下面")
+            && (s.contains("对话")
+                || s.contains("独白")
+                || s.contains("材料")
+                || s.contains("录音"))
     }
 
     fn should_stop_at_question(mode: ExerciseMode, last_seen: Option<u32>, num: u32) -> bool {
@@ -455,293 +533,5 @@ fn is_invisible_format(c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_standard_text_with_materials() {
-        let text = r#"
-Text 1
-1. Where does the conversation probably take place?
-A. In a library.
-B. In a bookstore.
-C. In a restaurant.
-答案: A
-解析: 女士提到了图书借阅证。
-
-Text 2
-2. What time will the train leave?
-A. At 8:30.  B. At 9:00.  C. At 9:30.
-Key: B
-"#;
-
-        let result = ExerciseParser::parse(text, 2);
-        assert_eq!(result.len(), 2);
-
-        // 材料 1
-        assert_eq!(result[0].material_ordinal, 1);
-        assert_eq!(result[0].title, "Text 1");
-        assert_eq!(result[0].questions.len(), 1);
-        let q1 = &result[0].questions[0];
-        assert_eq!(q1.num, 1);
-        assert_eq!(q1.stem, "Where does the conversation probably take place?");
-        assert_eq!(q1.options.len(), 3);
-        assert_eq!(q1.options[0], "A. In a library.");
-        assert_eq!(q1.answer.as_deref(), Some("A"));
-        assert!(q1.explanation.as_ref().unwrap().contains("图书借阅证"));
-
-        // 材料 2
-        assert_eq!(result[1].material_ordinal, 2);
-        assert_eq!(result[1].title, "Text 2");
-        assert_eq!(result[1].questions.len(), 1);
-        let q2 = &result[1].questions[0];
-        assert_eq!(q2.num, 2);
-        assert_eq!(q2.stem, "What time will the train leave?");
-        assert_eq!(q2.options.len(), 3);
-        assert_eq!(q2.options[1], "B. At 9:00.");
-        assert_eq!(q2.answer.as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn test_parse_end_answer_block() {
-        let text = r#"
-1. What does the man want to buy?
-A. A shirt.
-B. A coat.
-2. How much is it?
-A. $20.
-B. $30.
-
-【参考答案】
-1. A  2. B
-"#;
-
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].questions.len(), 2);
-        assert_eq!(result[0].questions[0].answer.as_deref(), Some("A"));
-        assert_eq!(result[0].questions[1].answer.as_deref(), Some("B"));
-    }
-
-    #[test]
-    fn test_parse_json_format() {
-        let json = r#"[
-            {
-                "material_ordinal": 1,
-                "title": "Passage 1",
-                "questions": [
-                    {
-                        "num": 1,
-                        "stem": "Who is the speaker?",
-                        "options": ["A. A teacher", "B. A student"],
-                        "answer": "A"
-                    }
-                ]
-            }
-        ]"#;
-
-        let result = ExerciseParser::parse(json, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].title, "Passage 1");
-        assert_eq!(result[0].questions[0].stem, "Who is the speaker?");
-        assert_eq!(result[0].questions[0].answer.as_deref(), Some("A"));
-    }
-
-    #[test]
-    fn test_parse_chinese_punctuation_and_parentheses() {
-        let text = r#"
-听力材料一
-1、这个人在做什么？
-(A) 看书 (B) 睡觉 (C) 跑步
-答案：C
-解析：听到脚步声。
-"#;
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].questions.len(), 1);
-        let q = &result[0].questions[0];
-        assert_eq!(q.num, 1);
-        assert_eq!(q.stem, "这个人在做什么？");
-        assert_eq!(q.options.len(), 3);
-        assert_eq!(q.options[0], "A. 看书");
-        assert_eq!(q.options[1], "B. 睡觉");
-        assert_eq!(q.options[2], "C. 跑步");
-        assert_eq!(q.answer.as_deref(), Some("C"));
-        assert_eq!(q.explanation.as_deref(), Some("听到脚步声。"));
-    }
-
-    #[test]
-    fn test_group_without_material_header_using_known_count() {
-        let text = r#"
-1. Question one
-A. Opt 1   B. Opt 2
-2. Question two
-A. Opt 1   B. Opt 2
-3. Question three
-A. Opt 1   B. Opt 2
-4. Question four
-A. Opt 1   B. Opt 2
-"#;
-        // 已知音频切分出了 2 个材料
-        let result = ExerciseParser::parse(text, 2);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].material_ordinal, 1);
-        assert_eq!(result[0].questions.len(), 2);
-        assert_eq!(result[1].material_ordinal, 2);
-        assert_eq!(result[1].questions.len(), 2);
-    }
-
-    #[test]
-    fn test_parse_with_bom_and_zero_width_chars() {
-        let text = "\u{feff}Text 1\u{200b}\n\
-                    1\u{200b}. What is the woman doing?\n\
-                    A\u{200b}. Driving a car.\n\
-                    B\u{200b}. Walking in the park.\n\
-                    答案\u{200b}: B\n\
-                    解析\u{200b}: 女士在公园散步。";
-
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].title, "Text 1");
-        assert_eq!(result[0].questions.len(), 1);
-        let q = &result[0].questions[0];
-        assert_eq!(q.num, 1);
-        assert_eq!(q.stem, "What is the woman doing?");
-        assert_eq!(
-            q.options,
-            vec!["A. Driving a car.", "B. Walking in the park."]
-        );
-        assert_eq!(q.answer.as_deref(), Some("B"));
-        assert_eq!(q.explanation.as_deref(), Some("女士在公园散步。"));
-    }
-
-    #[test]
-    fn test_parse_fullwidth_digits_and_letters() {
-        let text = "Ｔｅｘｔ　１\n\
-                    １．女士在做什么？\n\
-                    Ａ．看书　Ｂ．睡觉　Ｃ．跑步\n\
-                    答案：Ｃ\n\
-                    解析：听到脚步声。";
-
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].title, "Text 1");
-        assert_eq!(result[0].questions.len(), 1);
-        let q = &result[0].questions[0];
-        assert_eq!(q.num, 1);
-        assert_eq!(q.stem, "女士在做什么？");
-        assert_eq!(q.options, vec!["A. 看书", "B. 睡觉", "C. 跑步"]);
-        assert_eq!(q.answer.as_deref(), Some("C"));
-        assert_eq!(q.explanation.as_deref(), Some("听到脚步声。"));
-    }
-
-    #[test]
-    fn test_parse_nbsp_crlf_and_unicode_line_separators() {
-        let text = "Text\u{00a0}1\r\n\
-                    1.\u{00a0}Where are the speakers?\u{2028}\
-                    A.\u{00a0}In a library.\r\n\
-                    B.\u{00a0}In a bank.\u{2028}\
-                    Key:\u{00a0}A";
-
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].questions.len(), 1);
-        let q = &result[0].questions[0];
-        assert_eq!(q.stem, "Where are the speakers?");
-        assert_eq!(q.options, vec!["A. In a library.", "B. In a bank."]);
-        assert_eq!(q.answer.as_deref(), Some("A"));
-    }
-
-    #[test]
-    fn test_parse_json_with_bom() {
-        let json = "\u{feff}[{\"material_ordinal\":1,\"title\":\"Passage 1\",\"questions\":[{\"num\":1,\"stem\":\"Who is the speaker?\",\"options\":[\"A. A teacher\",\"B. A student\"],\"answer\":\"A\"}]}]";
-
-        let result = ExerciseParser::parse(json, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].title, "Passage 1");
-        assert_eq!(result[0].questions[0].stem, "Who is the speaker?");
-        assert_eq!(result[0].questions[0].answer.as_deref(), Some("A"));
-    }
-
-    #[test]
-    fn test_parse_chinese_standard_exam_listening_paper() {
-        let text = r#"一. 听力练习
-第一节（共5小题；每小题1分，满分5分）
-1．What do we know about Jim?
-A．He has a leg injury.									B．He withdrew from the football team.
-C．He spent his holiday with his teammates.
-2．What is the woman?
-A．Working in sales.	B．Working with people.		C．Working with numbers.
-3．What happened to the man last week?
-A．He lost his job.	B．He bought a newspaper.	C．He refused his co-workers.
-4．Where does the woman live now?
-A．In Miami.	B．In New York.			C．In Los Angeles.
-5．What probably is the man?
-A．A teacher.	B．A reporter.			C．A student.
-第二节（共10小题；每小题1.5分，满分15分）
-听下面一段对话，回答第6至第8小题。
-6．What did the woman feel scared of at university at the beginning?
-A．Taking tests.	B．Leaving home.			C．Communicating with new people.
-7．What is the woman studying at university?
-A．English.	B．French.			C．Russian.
-8．What does the man want to be?
-A．A teacher.	B．A translator.			C．A historian.
-听下面一段对话，回答第9至第11小题。
-9．What happened to the man on his journey?
-A．He was late arriving.									B．He couldn’t find his bags.	
-C．He lost his way to the destination.
-10．How long has the man been traveling?
-A．For 17 hours.	B．For 20 hours.			C．For 24 hours.
-11．Why did the hotel change the man’s room?
-A．He paid to have a better room.						B．The hotel has made a mistake.
-C．He has experienced a tough time.
-听下面一段独白，回答第12至第15小题。
-12．What did the speaker do before the year 2012?
-A．A fitness coach.	       B．A chess player.			C．A marathon runner.
-13．Why was the 2016 Olympics important for the speaker?
-A．He was motivated by Bolt.  B．He broke a world record.	C．He won fifth place.
-14．Which is the hardest for the speaker?
-A．Getting over an injury.     B．Doing strength training 	C．Representing Botswana.
-15．What is the speaker mainly talking about?
-A．His plan to go for the gold.					B．His experience on the track.	
-C．His love for his home country.
-"#;
-        // 未指定多材料时保留 4 个显式材料组
-        let result = ExerciseParser::parse(text, 1);
-        assert_eq!(result.len(), 4);
-        assert!(result[0].title.contains("第一节"));
-        assert_eq!(result[0].questions.len(), 5);
-        assert_eq!(result[0].questions[0].num, 1);
-        assert_eq!(result[0].questions[4].num, 5);
-
-        assert_eq!(result[1].title, "听下面一段对话，回答第6至第8小题");
-        assert_eq!(result[1].questions.len(), 3);
-        assert_eq!(result[1].questions[0].num, 6);
-        assert_eq!(result[1].questions[2].num, 8);
-
-        assert_eq!(result[2].title, "听下面一段对话，回答第9至第11小题");
-        assert_eq!(result[2].questions.len(), 3);
-        assert_eq!(result[2].questions[0].num, 9);
-        assert_eq!(result[2].questions[2].num, 11);
-
-        assert_eq!(result[3].title, "听下面一段独白，回答第12至第15小题");
-        assert_eq!(result[3].questions.len(), 4);
-        assert_eq!(result[3].questions[0].num, 12);
-        assert_eq!(result[3].questions[3].num, 15);
-
-        // 当已知音频切分为 8 个材料时（前 5 题为单题短对话，后 3 段长材料），智能展开第一节
-        let result_8 = ExerciseParser::parse(text, 8);
-        assert_eq!(result_8.len(), 8);
-        for i in 1..=5 {
-            assert_eq!(result_8[i - 1].material_ordinal, i as u32);
-            assert_eq!(result_8[i - 1].questions.len(), 1);
-            assert_eq!(result_8[i - 1].questions[0].num, i as u32);
-        }
-        assert_eq!(result_8[5].material_ordinal, 6);
-        assert_eq!(result_8[5].questions.len(), 3);
-        assert_eq!(result_8[6].material_ordinal, 7);
-        assert_eq!(result_8[6].questions.len(), 3);
-        assert_eq!(result_8[7].material_ordinal, 8);
-        assert_eq!(result_8[7].questions.len(), 4);
-    }
-}
+#[path = "exercise_parser_tests.rs"]
+mod tests;

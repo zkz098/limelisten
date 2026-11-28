@@ -1,10 +1,11 @@
 //! 听力播放进度与试题材料切换的同步逻辑。
 
-use lime_core::Chapter;
+use lime_core::{Chapter, MaterialExercise};
 
 /// 根据当前播放位置 `pos_ms` 与章节列表，计算应当展示的材料序号与高亮题号。
 ///
-/// - 若处于材料级章节（含「引言」），返回 `(material_ordinal, None)`；
+/// - 若处于「引言」章节（或其子章节），返回 `(0, None)`，不展示正式试题；
+/// - 若处于材料级章节，返回 `(material_ordinal, None)`；
 /// - 若处于子章节「第 N 遍」（同一材料的朗读遍次），保持父材料的 `material_ordinal`，不误判为第 N 题；
 /// - 若处于明确标号「第 N 题」的子章节，额外返回高亮题号 `Some(N)`。
 pub fn resolve_exercise_sync(
@@ -19,7 +20,7 @@ pub fn resolve_exercise_sync(
     match cur_chap {
         Some(c) if c.is_material() => {
             let ord = if c.title == lime_core::INTRO_TITLE {
-                1
+                0
             } else {
                 c.ordinal.max(1)
             };
@@ -29,7 +30,13 @@ pub fn resolve_exercise_sync(
             let p_ord = c
                 .parent
                 .and_then(|p_idx| chapters.get(p_idx))
-                .map(|p| p.ordinal.max(1))
+                .map(|p| {
+                    if p.title == lime_core::INTRO_TITLE {
+                        0
+                    } else {
+                        p.ordinal.max(1)
+                    }
+                })
                 .unwrap_or(1);
             let q_num = c
                 .title
@@ -42,10 +49,13 @@ pub fn resolve_exercise_sync(
     }
 }
 
-/// 在演示模式下按方向翻页材料序号（1-based，钳位在 `1..=total`）。
+/// 在演示模式下按方向翻页材料序号（1-based，钳位在 `1..=total`；若当前在引言 `0`，向后翻页进入材料 1）。
 pub fn step_material_ordinal(current: u32, total: usize, dir: i32) -> u32 {
     if total == 0 {
         return current;
+    }
+    if current == 0 {
+        return if dir > 0 { 1 } else { 0 };
     }
     let max_ord = total as u32;
     let cur = current.clamp(1, max_ord);
@@ -54,6 +64,35 @@ pub fn step_material_ordinal(current: u32, total: usize, dir: i32) -> u32 {
     } else {
         (cur + 1).min(max_ord)
     }
+}
+
+/// 从选项文本（如 `"A. In a library."`）中提取大写选项字母键。
+pub fn extract_option_key(opt_str: &str) -> String {
+    opt_str
+        .chars()
+        .find(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "A".to_string())
+}
+
+/// 根据当前材料序号与题号，定位右侧试题区应展示的材料；
+/// 当处于「引言」（`cur_mat_ord == 0`）时返回 `None`，不回退展示第一题。
+pub fn resolve_material_for_ui(
+    exercises: &[MaterialExercise],
+    cur_mat_ord: u32,
+    active_q_num: Option<u32>,
+) -> Option<&MaterialExercise> {
+    if cur_mat_ord == 0 {
+        return None;
+    }
+    active_q_num
+        .and_then(|q_num| {
+            exercises
+                .iter()
+                .find(|m| m.questions.iter().any(|q| q.num == q_num))
+        })
+        .or_else(|| exercises.iter().find(|m| m.material_ordinal == cur_mat_ord))
+        .or_else(|| exercises.first())
 }
 
 #[cfg(test)]
@@ -95,13 +134,16 @@ mod tests {
     fn sync_stays_on_parent_material_during_pass_subchapters() {
         let chapters = vec![
             make_mat(0, 0, 0, 10_000, lime_core::INTRO_TITLE),
-            make_mat(1, 1, 10_000, 30_000, "材料 1"),
-            make_mat(2, 2, 30_000, 70_000, "材料 2"),
-            make_pass(3, 1, 2, 30_000, 50_000),
-            make_pass(4, 2, 2, 50_000, 70_000),
+            make_pass(1, 1, 0, 2_000, 8_000),
+            make_mat(2, 1, 10_000, 30_000, "材料 1"),
+            make_mat(3, 2, 30_000, 70_000, "材料 2"),
+            make_pass(4, 1, 3, 30_000, 50_000),
+            make_pass(5, 2, 3, 50_000, 70_000),
         ];
 
-        assert_eq!(resolve_exercise_sync(&chapters, 5_000, 1), (1, None));
+        // 处于「引言」或其子遍次时，返回 (0, None)，不展示第一题
+        assert_eq!(resolve_exercise_sync(&chapters, 1_000, 1), (0, None));
+        assert_eq!(resolve_exercise_sync(&chapters, 5_000, 1), (0, None));
         assert_eq!(resolve_exercise_sync(&chapters, 15_000, 1), (1, None));
         // 在材料 2 的「第 1 遍」播放时，必须保持在材料 2，而不是误判为第 1 题
         assert_eq!(resolve_exercise_sync(&chapters, 35_000, 1), (2, None));
@@ -110,9 +152,21 @@ mod tests {
 
     #[test]
     fn step_material_clamps_to_bounds() {
+        assert_eq!(step_material_ordinal(0, 5, -1), 0);
+        assert_eq!(step_material_ordinal(0, 5, 1), 1);
         assert_eq!(step_material_ordinal(1, 5, -1), 1);
         assert_eq!(step_material_ordinal(1, 5, 1), 2);
         assert_eq!(step_material_ordinal(5, 5, 1), 5);
         assert_eq!(step_material_ordinal(5, 5, -1), 4);
+    }
+
+    #[test]
+    fn resolve_material_for_ui_hides_questions_on_intro() {
+        let exs = vec![MaterialExercise::new(1, "材料 1", vec![])];
+        assert!(resolve_material_for_ui(&exs, 0, None).is_none());
+        assert_eq!(
+            resolve_material_for_ui(&exs, 1, None).map(|m| m.material_ordinal),
+            Some(1)
+        );
     }
 }
