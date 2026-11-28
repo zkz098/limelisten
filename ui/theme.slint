@@ -1,0 +1,174 @@
+// OpenWrt Argon-inspired design tokens, RemixIcon glyphs, and shared data structs.
+
+export global Theme {
+    // ---- Canvas & Surfaces ----
+    out property <color> bg-canvas: #f4f5f9;
+    out property <color> bg-card: #ffffff;
+    out property <color> bg-subtle: #f8f9fc;
+    out property <color> bg-hover: #f1f3f9;
+    out property <color> bg-active: #eef1fd;
+    out property <color> bg-overlay: #0f172a66;
+
+    // ---- Borders ----
+    out property <color> border-light: #e8ecf4;
+    out property <color> border-normal: #dce2ee;
+    out property <color> border-hover: #b8c2d8;
+
+    // ---- Argon Indigo Brand Accent ----
+    out property <color> primary: #5e72e4;
+    out property <color> primary-hover: #4a5fd4;
+    out property <color> primary-pressed: #3a4ec2;
+    out property <color> primary-soft: #eef1fd;
+    out property <color> primary-border: #c7d2fe;
+    out property <color> primary-text: #4355c4;
+
+    // ---- Text Hierarchy ----
+    out property <color> text-title: #0f172a;
+    out property <color> text-main: #1e293b;
+    out property <color> text-secondary: #525f7f;
+    out property <color> text-muted: #8898aa;
+
+    // ---- Semantic Colors ----
+    out property <color> success: #2dce89;
+    out property <color> success-soft: #e6faf1;
+    out property <color> success-text: #15803d;
+    out property <color> success-border: #a7e9cc;
+
+    out property <color> warning: #fb6340;
+    out property <color> warning-soft: #fff3ed;
+    out property <color> warning-text: #b84327;
+    out property <color> warning-border: #fbd0be;
+
+    out property <color> amber: #f59e0b;
+    out property <color> amber-soft: #fef3c7;
+    out property <color> amber-text: #92400e;
+    out property <color> amber-light: #fefce8;
+    out property <color> amber-border: #fef08a;
+
+    out property <color> info: #11cdef;
+    out property <color> info-soft: #e6f9fd;
+    out property <color> info-text: #0284c7;
+
+    out property <color> danger: #f5365c;
+    out property <color> danger-soft: #fde8ec;
+    out property <color> danger-text: #b91c3c;
+
+    // ---- Model Spec Badges ----
+    out property <color> purple-soft: #ede9fe;
+    out property <color> purple-text: #6d28d9;
+}
+
+export global Ri {
+    out property <string> folder-open: "\u{ed70}";
+    out property <string> folder-add: "\u{ed5a}";
+    out property <string> scissors: "\u{f0c1}";
+    out property <string> captions: "\u{eb9b}";
+    out property <string> file-sub: "\u{ed0f}";
+    out property <string> tab-chapter: "\u{ecef}";
+    out property <string> tab-media: "\u{ed54}";
+    out property <string> lock: "\u{eecd}";
+    out property <string> tools: "\u{f21b}";
+    out property <string> headphone: "\u{ee05}";
+    out property <string> split: "\u{f17a}";
+    out property <string> merge: "\u{ef41}";
+    out property <string> music: "\u{ef83}";
+    out property <string> play: "\u{f00a}";
+    out property <string> pause: "\u{efd7}";
+    out property <string> skip-back: "\u{f13f}";
+    out property <string> skip-forward: "\u{f143}";
+    out property <string> speed: "\u{f177}";
+    out property <string> repeat: "\u{f072}";
+    out property <string> repeat-one: "\u{f076}";
+    out property <string> pause-circle: "\u{efd6}";
+    out property <string> play-circle: "\u{f009}";
+    out property <string> add: "\u{ea13}";
+    out property <string> subtract: "\u{f1af}";
+    out property <string> check: "\u{eb7b}";
+    out property <string> time: "\u{f20f}";
+    out property <string> volume: "\u{f2a2}";
+    out property <string> eye: "\u{ecb5}";
+    out property <string> eye-off: "\u{ecb7}";
+    out property <string> arrow-down-s: "\u{ea4e}";
+    out property <string> arrow-up-s: "\u{ea78}";
+    out property <string> arrow-right-s: "\u{ea6e}";
+    out property <string> close: "\u{eb99}";
+    out property <string> download: "\u{ec5a}";
+    out property <string> info: "\u{ee59}";
+    out property <string> github: "\u{edca}";
+    out property <string> external-link: "\u{ecaf}";
+    out property <string> question-line: "\u{f035}";
+    out property <string> survey: "\u{f1c4}";
+    out property <string> edit: "\u{ec86}";
+    out property <string> delete-icon: "\u{ec2a}";
+    out property <string> save: "\u{f0b1}";
+    out property <string> layout-column: "\u{ee8d}";
+    out property <string> equalizer: "\u{ec9d}";
+    out property <string> menu-fold: "\u{ef3d}";
+    out property <string> menu-unfold: "\u{ef40}";
+}
+
+export struct MediaRow {
+    id: int,
+    title: string,
+    duration-str: string,
+    progress-ratio: float,
+    is-analyzed: bool,
+}
+
+export struct ChapterRow {
+    chapter-index: int,
+    title: string,
+    time-range: string,
+    level: int,
+    sub-count: int,
+    confidence: float,
+    low-confidence: bool,
+    locked: bool,
+    collapsed: bool,
+}
+
+export struct WordCell {
+    text: string,
+    start-ms: int,
+    idx: int,
+}
+
+export struct WhisperBuildRow {
+    id: string,
+    name: string,
+    desc: string,
+    size-str: string,
+    installed: bool,
+    downloading: bool,
+    download-progress: float,
+    download-status: string,
+}
+
+export struct ModelBenchmarkRow {
+    spec: string,
+    name: string,
+    filename: string,
+    desc: string,
+    installed: bool,
+    file-size: string,
+    downloading: bool,
+    download-progress: float,
+    download-status: string,
+    bench-status: string,
+    is-recommended: bool,
+}
+
+export struct QuestionOptionItem {
+    key: string,
+    text: string,
+}
+
+export struct ExerciseQuestionRow {
+    num: int,
+    stem: string,
+    options: [QuestionOptionItem],
+    selected-opt: string,
+    correct-answer: string,
+    explanation: string,
+    is-current: bool,
+}

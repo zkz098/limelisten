@@ -1,0 +1,268 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Ri, WordCell } from "theme.slint";
+
+export component RiIcon inherits Text {
+    in property <string> icon: "";
+    in property <color> icon-color: Theme.text-secondary;
+    in property <length> icon-size: 16px;
+
+    font-family: "remixicon";
+    text: root.icon;
+    color: root.icon-color;
+    font-size: root.icon-size;
+    vertical-alignment: center;
+    horizontal-alignment: center;
+}
+
+export component RiButton inherits Rectangle {
+    in property <string> icon: "";
+    in property <string> text: "";
+    in property <color> icon-color: root.primary ? #ffffff : Theme.text-secondary;
+    in property <length> icon-size: 15px;
+    in property <bool> primary: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 34px;
+    in property <length> h-pad: 12px;
+    callback clicked();
+
+    border-radius: 8px;
+    background: !root.enabled ? Theme.bg-subtle :
+        (touch.pressed ? (root.primary ? Theme.primary-pressed : Theme.border-normal) :
+        (touch.has-hover ? (root.primary ? Theme.primary-hover : Theme.bg-hover) :
+        (root.primary ? Theme.primary : (root.active ? Theme.primary-soft : Theme.bg-card))));
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.primary ? transparent :
+        (root.active ? Theme.primary-border : (touch.has-hover ? Theme.border-hover : Theme.border-normal));
+    height: root.btn-height;
+
+    animate background, border-color { duration: 150ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: root.h-pad;
+        padding-right: root.h-pad;
+        spacing: 6px;
+        alignment: center;
+        cross-axis-alignment: center;
+        if root.icon != "" : Text {
+            font-family: "remixicon";
+            text: root.icon;
+            color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : (root.active ? Theme.primary-text : root.icon-color));
+            font-size: root.icon-size;
+            vertical-alignment: center;
+        }
+        if root.text != "" : Text {
+            text: root.text;
+            color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : (root.active ? Theme.primary-text : Theme.text-main));
+            font-size: 12px;
+            font-weight: (root.primary || root.active) ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> icon: "";
+    in property <string> label: "";
+    in property <string> badge: "";
+    in property <bool> active: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 8px;
+    background: root.active ? Theme.primary-soft : (nav-touch.has-hover ? Theme.bg-hover : transparent);
+    animate background { duration: 150ms; easing: ease-out; }
+
+    // Argon left accent indicator bar for active route
+    if root.active : Rectangle {
+        x: 0px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 1.5px;
+        background: Theme.primary;
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 0px : 12px;
+        padding-right: root.compact ? 0px : 10px;
+        spacing: 10px;
+        alignment: root.compact ? center : start;
+        cross-axis-alignment: center;
+
+        RiIcon {
+            icon: root.icon;
+            icon-size: 16px;
+            icon-color: root.active ? Theme.primary : (nav-touch.has-hover ? Theme.text-main : Theme.text-secondary);
+            animate icon-color { duration: 150ms; easing: ease-out; }
+        }
+
+        if !root.compact : Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? Theme.primary-text : (nav-touch.has-hover ? Theme.text-title : Theme.text-secondary);
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if !root.compact && root.badge != "" : Rectangle {
+            height: 18px;
+            border-radius: 9px;
+            background: root.active ? Theme.primary : Theme.success-soft;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                alignment: center;
+                Text {
+                    text: root.badge;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: root.active ? #ffffff : Theme.success-text;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    nav-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AudioVisualizer inherits HorizontalLayout {
+    in property <bool> playing: false;
+    spacing: 2px;
+    alignment: center;
+    width: 18px;
+    height: 16px;
+
+    Rectangle {
+        width: 3px;
+        border-radius: 1.5px;
+        background: root.playing ? Theme.primary : Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+        height: root.playing ? 13px : 4px;
+        animate height { duration: 180ms; easing: ease-out; }
+        animate background { duration: 150ms; }
+    }
+    Rectangle {
+        width: 3px;
+        border-radius: 1.5px;
+        background: root.playing ? Theme.primary-hover : Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+        height: root.playing ? 15px : 6px;
+        animate height { duration: 180ms; easing: ease-out; }
+        animate background { duration: 150ms; }
+    }
+    Rectangle {
+        width: 3px;
+        border-radius: 1.5px;
+        background: root.playing ? Theme.info : Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+        height: root.playing ? 10px : 4px;
+        animate height { duration: 180ms; easing: ease-out; }
+        animate background { duration: 150ms; }
+    }
+    Rectangle {
+        width: 3px;
+        border-radius: 1.5px;
+        background: root.playing ? Theme.primary : Theme.text-muted;
+        y: (parent.height - self.height) / 2;
+        height: root.playing ? 12px : 5px;
+        animate height { duration: 180ms; easing: ease-out; }
+        animate background { duration: 150ms; }
+    }
+}
+
+export component SubtitleStage inherits Rectangle {
+    in property <[[WordCell]]> lines: [];
+    in property <int> active-word: -1;
+    in property <bool> show-transcript: true;
+    callback click-word(int);
+    callback toggle-transcript();
+
+    background: Theme.bg-card;
+    border-radius: 10px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        if root.show-transcript : ScrollView {
+            VerticalLayout {
+                alignment: start;
+                spacing: 12px;
+                for line in root.lines : HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for w in line : Rectangle {
+                        background: w.idx == root.active-word ? Theme.amber-soft : (word-touch.has-hover ? Theme.bg-hover : transparent);
+                        border-color: w.idx == root.active-word ? Theme.amber : (word-touch.has-hover ? Theme.border-normal : transparent);
+                        border-width: 1px;
+                        border-radius: 6px;
+                        animate background, border-color { duration: 120ms; easing: ease-out; }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            alignment: center;
+                            Text {
+                                text: w.text;
+                                color: w.idx == root.active-word ? Theme.amber-text : (word-touch.has-hover ? Theme.text-title : Theme.text-main);
+                                font-size: 20px;
+                                font-weight: w.idx == root.active-word ? 700 : 400;
+                                vertical-alignment: center;
+                                animate color { duration: 120ms; easing: ease-out; }
+                            }
+                        }
+                        word-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.click-word(w.idx); }
+                        }
+                    }
+                }
+            }
+        }
+        if !root.show-transcript : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-subtle;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border-light;
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                RiIcon {
+                    icon: Ri.eye-off;
+                    icon-size: 40px;
+                    icon-color: Theme.text-muted;
+                }
+                Text {
+                    text: "原文已隐藏（盲听模式）";
+                    color: Theme.text-secondary;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    RiButton {
+                        icon: Ri.eye;
+                        text: "显示原文";
+                        clicked => { root.toggle-transcript(); }
+                    }
+                }
+            }
+        }
+    }
+}

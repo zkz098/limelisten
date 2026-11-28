@@ -1,0 +1,256 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Ri, ExerciseQuestionRow } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+
+export component ExerciseView inherits Rectangle {
+    in property <[ExerciseQuestionRow]> questions: [];
+    in property <string> material-title: "";
+    in property <bool> submitted: false;
+    in property <bool> has-exercises: false;
+    in-out property <bool> presentation-mode: false;
+    callback select-option(int, string);
+    callback toggle-submitted();
+    callback reset-exam();
+    callback seek-question(int);
+    callback step-material(int);
+    callback open-import();
+    callback open-manual-entry();
+    callback edit-question(int);
+    callback delete-question(int);
+    callback toggle-presentation();
+
+    background: Theme.bg-card;
+    border-radius: 10px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 14px;
+        // 顶部控制行
+        HorizontalLayout {
+            height: 34px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+            RiIcon {
+                icon: Ri.survey;
+                icon-size: 16px;
+                icon-color: Theme.primary;
+            }
+            Text {
+                text: root.material-title != "" ? root.material-title : "听力试题";
+                font-size: root.presentation-mode ? 18px : 14px;
+                font-weight: 700;
+                color: Theme.text-title;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if root.questions.length > 0 : Text {
+                text: "共 " + root.questions.length + " 题";
+                font-size: root.presentation-mode ? 14px : 12px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            if root.questions.length > 0 && root.presentation-mode : RiButton {
+                icon: Ri.skip-back; text: "上一组"; btn-height: 30px;
+                clicked => { root.step-material(-1); }
+            }
+            if root.questions.length > 0 && root.presentation-mode : RiButton {
+                icon: Ri.skip-forward; text: "下一组"; btn-height: 30px;
+                clicked => { root.step-material(1); }
+            }
+            if root.questions.length > 0 : RiButton {
+                text: root.presentation-mode ? (root.submitted ? "隐藏答案" : "显示答案") : (root.submitted ? "重新作答" : "交卷核对");
+                primary: !root.submitted;
+                btn-height: 30px;
+                clicked => { root.toggle-submitted(); }
+            }
+            if root.questions.length > 0 || root.presentation-mode : RiButton {
+                text: root.presentation-mode ? "退出演示 (Esc)" : "演示模式";
+                primary: root.presentation-mode;
+                btn-height: 30px;
+                clicked => { root.toggle-presentation(); }
+            }
+            if !root.presentation-mode : RiButton {
+                icon: Ri.add; text: "录入"; btn-height: 30px;
+                clicked => { root.open-manual-entry(); }
+            }
+            if !root.presentation-mode : RiButton {
+                icon: Ri.survey; text: "导入"; btn-height: 30px;
+                clicked => { root.open-import(); }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border-light; }
+
+        // 空状态
+        if root.questions.length == 0 : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-subtle;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border-light;
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                RiIcon {
+                    icon: Ri.survey;
+                    icon-size: 44px;
+                    icon-color: Theme.text-muted;
+                }
+                Text {
+                    text: root.has-exercises ? "当前材料暂无对应的试题" : "当前音频尚未导入题目";
+                    color: Theme.text-secondary;
+                    font-size: 14px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.has-exercises ? "随着播放切换到下一材料，试题将自动呈现" : "导入或手动录入后将根据听力材料自动联动呈现试题";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    RiButton {
+                        icon: Ri.add;
+                        text: "手动录入题目";
+                        primary: true;
+                        clicked => { root.open-manual-entry(); }
+                    }
+                    RiButton {
+                        icon: Ri.survey;
+                        text: "批量粘贴导入";
+                        clicked => { root.open-import(); }
+                    }
+                }
+            }
+        }
+
+        // 题目列表
+        if root.questions.length > 0 : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 16px;
+                for q in root.questions : Rectangle {
+                    background: q.is-current ? Theme.primary-soft : Theme.bg-card;
+                    border-radius: 10px;
+                    border-width: q.is-current ? 1.5px : 1px;
+                    border-color: q.is-current ? Theme.primary : Theme.border-light;
+                    animate border-color, background { duration: 150ms; easing: ease-out; }
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: center;
+                            Text {
+                                text: "第 " + q.num + " 题";
+                                font-size: root.presentation-mode ? 17px : 13px;
+                                font-weight: 700;
+                                color: q.is-current ? Theme.primary-text : Theme.text-title;
+                                vertical-alignment: center;
+                            }
+                            if q.is-current : Rectangle {
+                                height: 20px; border-radius: 10px; background: Theme.primary;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 8px; alignment: center;
+                                    Text {
+                                        text: "正在播放"; font-size: 10px; font-weight: 700;
+                                        color: #ffffff; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if !root.presentation-mode : RiButton {
+                                icon: Ri.headphone; text: "试听"; btn-height: 26px;
+                                clicked => { root.seek-question(q.num); }
+                            }
+                            if !root.presentation-mode : RiButton {
+                                icon: Ri.edit; btn-height: 26px; h-pad: 8px;
+                                clicked => { root.edit-question(q.num); }
+                            }
+                            if !root.presentation-mode : RiButton {
+                                icon: Ri.delete-icon; btn-height: 26px; h-pad: 8px;
+                                clicked => { root.delete-question(q.num); }
+                            }
+                        }
+                        Text {
+                            text: q.stem;
+                            font-size: root.presentation-mode ? 22px : 14px;
+                            color: Theme.text-main;
+                            font-weight: root.presentation-mode ? 600 : 500;
+                            wrap: word-wrap;
+                        }
+                        VerticalLayout {
+                            spacing: root.presentation-mode ? 10px : 8px;
+                            for opt in q.options : Rectangle {
+                                min-height: root.presentation-mode ? 48px : 36px;
+                                border-radius: 8px; border-width: 1px;
+                                background: !root.submitted ?
+                                    (!root.presentation-mode && opt.key == q.selected-opt ? Theme.primary-soft : (!root.presentation-mode && opt-touch.has-hover ? Theme.bg-subtle : Theme.bg-card)) :
+                                    (opt.key == q.correct-answer ? Theme.success-soft : (!root.presentation-mode && opt.key == q.selected-opt ? Theme.danger-soft : Theme.bg-subtle));
+                                border-color: !root.submitted ?
+                                    (!root.presentation-mode && opt.key == q.selected-opt ? Theme.primary : (!root.presentation-mode && opt-touch.has-hover ? Theme.border-hover : Theme.border-light)) :
+                                    (opt.key == q.correct-answer ? Theme.success : (!root.presentation-mode && opt.key == q.selected-opt ? Theme.danger : Theme.border-light));
+                                animate background, border-color { duration: 120ms; easing: ease-out; }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+                                    spacing: 10px; alignment: center;
+                                    if !root.presentation-mode : Rectangle {
+                                        width: 16px; height: 16px; border-radius: 8px; border-width: 1.5px;
+                                        border-color: !root.submitted ?
+                                            (opt.key == q.selected-opt ? Theme.primary : Theme.text-muted) :
+                                            (opt.key == q.correct-answer ? Theme.success : (opt.key == q.selected-opt ? Theme.danger : Theme.border-normal));
+                                        background: #ffffff;
+                                        if opt.key == q.selected-opt || (root.submitted && opt.key == q.correct-answer) : Rectangle {
+                                            width: 8px; height: 8px; border-radius: 4px;
+                                            background: !root.submitted ? Theme.primary : (opt.key == q.correct-answer ? Theme.success : Theme.danger);
+                                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1; text: opt.text;
+                                        font-size: root.presentation-mode ? 19px : 13px;
+                                        color: !root.submitted ?
+                                            (!root.presentation-mode && opt.key == q.selected-opt ? Theme.primary-text : Theme.text-main) :
+                                            (opt.key == q.correct-answer ? Theme.success-text : (!root.presentation-mode && opt.key == q.selected-opt ? Theme.danger-text : Theme.text-muted));
+                                        font-weight: ((!root.presentation-mode && opt.key == q.selected-opt) || (root.submitted && opt.key == q.correct-answer)) ? 600 : 400;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.submitted && opt.key == q.correct-answer : Text {
+                                        text: "正确答案"; font-size: root.presentation-mode ? 14px : 11px; font-weight: 700;
+                                        color: Theme.success-text; vertical-alignment: center;
+                                    }
+                                    if !root.presentation-mode && root.submitted && opt.key == q.selected-opt && opt.key != q.correct-answer : Text {
+                                        text: "您的选择"; font-size: 11px; font-weight: 700;
+                                        color: Theme.danger-text; vertical-alignment: center;
+                                    }
+                                }
+                                opt-touch := TouchArea {
+                                    enabled: !root.submitted && !root.presentation-mode;
+                                    mouse-cursor: !root.submitted && !root.presentation-mode ? pointer : default;
+                                    clicked => { root.select-option(q.num, opt.key); }
+                                }
+                            }
+                        }
+                        if root.submitted && q.explanation != "" : Rectangle {
+                            background: Theme.amber-light; border-radius: 8px; border-width: 1px; border-color: Theme.amber-border;
+                            HorizontalLayout {
+                                padding: 10px; spacing: 8px;
+                                RiIcon { icon: Ri.info; icon-size: 14px; icon-color: Theme.amber; }
+                                Text {
+                                    horizontal-stretch: 1; text: "解析：" + q.explanation;
+                                    font-size: root.presentation-mode ? 16px : 12px;
+                                    color: Theme.amber-text; wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
