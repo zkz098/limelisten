@@ -192,6 +192,10 @@ fn clamp_to_current_monitor(ui: &MainWindow, initial_fit: bool) {
         let cur_w = phys.width as f64 / scale;
         let cur_h = phys.height as f64 / scale;
 
+        if winit_win.fullscreen().is_some() {
+            return (cur_w, cur_h);
+        }
+
         let Some(monitor) = winit_win
             .current_monitor()
             .or_else(|| winit_win.primary_monitor())
@@ -247,37 +251,74 @@ fn clamp_to_current_monitor(ui: &MainWindow, initial_fit: bool) {
     }
 }
 
+/// 切换或设置大屏演示模式：同步更新 UI 状态与窗口全屏。
+pub fn set_presentation_mode(ui: &MainWindow, enabled: bool) {
+    ui.set_exercise_presentation_mode(enabled);
+    ui.window().set_fullscreen(enabled);
+}
+
+/// 处理 winit 窗口事件：跨屏缩放自适应、窗口尺寸响应式标志同步及演示模式 Esc 退出。
+fn handle_winit_window_event(
+    ui_weak: &slint::Weak<MainWindow>,
+    win: &slint::Window,
+    event: &winit::event::WindowEvent,
+) {
+    match event {
+        winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+            let ui_weak = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    clamp_to_current_monitor(&ui, false);
+                }
+            });
+        }
+        winit::event::WindowEvent::Resized(phys) => {
+            let scale = win.scale_factor() as f64;
+            if scale > 0.0 {
+                let w = phys.width as f64 / scale;
+                let h = phys.height as f64 / scale;
+                let ui_weak = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        sync_responsive_flags(&ui, w, h);
+                    }
+                });
+            }
+        }
+        winit::event::WindowEvent::KeyboardInput { event, .. }
+            if event.state == winit::event::ElementState::Pressed
+                && event.logical_key
+                    == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+        {
+            let ui_weak = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    if ui.get_exercise_presentation_mode() {
+                        set_presentation_mode(&ui, false);
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
 /// 显示主窗口、按当前显示器可用工作区自适应窗口大小，并监听跨屏 DPI 切换与窗口缩放事件。
 pub fn show_and_fit(ui: &MainWindow) -> Result<(), slint::PlatformError> {
     ui.show()?;
     clamp_to_current_monitor(ui, true);
 
+    let ui_weak_toggle = ui.as_weak();
+    ui.on_toggle_presentation_mode(move || {
+        if let Some(ui) = ui_weak_toggle.upgrade() {
+            let next = !ui.get_exercise_presentation_mode();
+            set_presentation_mode(&ui, next);
+        }
+    });
+
     let ui_weak = ui.as_weak();
     ui.window().on_winit_window_event(move |win, event| {
-        match event {
-            winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                let ui_weak = ui_weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        clamp_to_current_monitor(&ui, false);
-                    }
-                });
-            }
-            winit::event::WindowEvent::Resized(phys) => {
-                let scale = win.scale_factor() as f64;
-                if scale > 0.0 {
-                    let w = phys.width as f64 / scale;
-                    let h = phys.height as f64 / scale;
-                    let ui_weak = ui_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = ui_weak.upgrade() {
-                            sync_responsive_flags(&ui, w, h);
-                        }
-                    });
-                }
-            }
-            _ => {}
-        }
+        handle_winit_window_event(&ui_weak, win, event);
         EventResult::Propagate
     });
 

@@ -233,6 +233,7 @@ component ExerciseView inherits Rectangle {
     callback open-manual-entry();
     callback edit-question(int);
     callback delete-question(int);
+    callback toggle-presentation();
 
     background: white;
     border-radius: 8px;
@@ -254,7 +255,7 @@ component ExerciseView inherits Rectangle {
             }
             Text {
                 text: root.material-title != "" ? root.material-title : "听力试题";
-                font-size: 14px;
+                font-size: root.presentation-mode ? 18px : 14px;
                 font-weight: 700;
                 color: #0f172a;
                 vertical-alignment: center;
@@ -263,7 +264,7 @@ component ExerciseView inherits Rectangle {
             }
             if root.questions.length > 0 : Text {
                 text: "（共 " + root.questions.length + " 题）";
-                font-size: 12px;
+                font-size: root.presentation-mode ? 14px : 12px;
                 color: #64748b;
                 vertical-alignment: center;
             }
@@ -282,10 +283,10 @@ component ExerciseView inherits Rectangle {
                 clicked => { root.toggle-submitted(); }
             }
             if root.questions.length > 0 || root.presentation-mode : RiButton {
-                text: root.presentation-mode ? "退出演示" : "演示模式";
+                text: root.presentation-mode ? "退出演示 (Esc)" : "演示模式";
                 primary: root.presentation-mode;
                 btn-height: 28px;
-                clicked => { root.presentation-mode = !root.presentation-mode; }
+                clicked => { root.toggle-presentation(); }
             }
             if !root.presentation-mode : RiButton {
                 icon: Ri.add; text: "手动录入"; btn-height: 28px;
@@ -363,7 +364,7 @@ component ExerciseView inherits Rectangle {
                             alignment: center;
                             Text {
                                 text: "第 " + q.num + " 题";
-                                font-size: root.presentation-mode ? 15px : 13px;
+                                font-size: root.presentation-mode ? 17px : 13px;
                                 font-weight: 700;
                                 color: q.is-current ? #1d4ed8 : #0f172a;
                                 vertical-alignment: center;
@@ -395,16 +396,16 @@ component ExerciseView inherits Rectangle {
                         // 题干
                         Text {
                             text: q.stem;
-                            font-size: root.presentation-mode ? 18px : 14px;
+                            font-size: root.presentation-mode ? 22px : 14px;
                             color: #1e293b;
                             font-weight: root.presentation-mode ? 600 : 500;
                             wrap: word-wrap;
                         }
                         // 选项列表
                         VerticalLayout {
-                            spacing: root.presentation-mode ? 8px : 6px;
+                            spacing: root.presentation-mode ? 10px : 6px;
                             for opt in q.options : Rectangle {
-                                min-height: root.presentation-mode ? 42px : 34px;
+                                min-height: root.presentation-mode ? 48px : 34px;
                                 border-radius: 6px; border-width: 1px;
                                 background: !root.submitted ?
                                     (!root.presentation-mode && opt.key == q.selected-opt ? #eff6ff : (!root.presentation-mode && opt-touch.has-hover ? #f8fafc : #ffffff)) :
@@ -432,7 +433,7 @@ component ExerciseView inherits Rectangle {
                                     // 选项文本
                                     Text {
                                         horizontal-stretch: 1; text: opt.text;
-                                        font-size: root.presentation-mode ? 16px : 13px;
+                                        font-size: root.presentation-mode ? 19px : 13px;
                                         color: !root.submitted ?
                                             (!root.presentation-mode && opt.key == q.selected-opt ? #1d4ed8 : #1e293b) :
                                             (opt.key == q.correct-answer ? #15803d : (!root.presentation-mode && opt.key == q.selected-opt ? #b91c1c : #64748b));
@@ -442,7 +443,7 @@ component ExerciseView inherits Rectangle {
                                     }
                                     // 提交/显示答案后的提示标签
                                     if root.submitted && opt.key == q.correct-answer : Text {
-                                        text: "正确答案"; font-size: 11px; font-weight: 700;
+                                        text: "正确答案"; font-size: root.presentation-mode ? 14px : 11px; font-weight: 700;
                                         color: #15803d; vertical-alignment: center;
                                     }
                                     if !root.presentation-mode && root.submitted && opt.key == q.selected-opt && opt.key != q.correct-answer : Text {
@@ -465,7 +466,7 @@ component ExerciseView inherits Rectangle {
                                 RiIcon { icon: Ri.info; icon-size: 14px; icon-color: #ca8a04; }
                                 Text {
                                     horizontal-stretch: 1; text: "解析：" + q.explanation;
-                                    font-size: root.presentation-mode ? 14px : 12px;
+                                    font-size: root.presentation-mode ? 16px : 12px;
                                     color: #854d0e; wrap: word-wrap;
                                 }
                             }
@@ -692,6 +693,7 @@ export component MainWindow inherits Window {
     callback edit-exercise-question(int);
     callback delete-exercise-question(int);
     callback save-exercise-question(bool);
+    callback toggle-presentation-mode();
 
     // 测速与模型命令
     callback open-bench-modal();
@@ -721,7 +723,7 @@ export component MainWindow inherits Window {
         padding: 12px;
         spacing: 10px;
         // ================= 顶部导航工具栏 =================
-        Rectangle {
+        if !root.exercise-presentation-mode : Rectangle {
             height: root.compact-toolbar ? 78px : 48px;
             background: white;
             border-radius: 8px;
@@ -806,7 +808,7 @@ export component MainWindow inherits Window {
             spacing: 12px;
             vertical-stretch: 1;
             // ---------------- 左侧栏（自适应 256px-380px）：章节 / 媒体库 ----------------
-            Rectangle {
+            if !root.exercise-presentation-mode : Rectangle {
                 width: root.compact-window ? 256px : (root.compact-toolbar ? 300px : 380px);
                 background: white;
                 border-radius: 8px;
@@ -1156,7 +1158,7 @@ export component MainWindow inherits Window {
                         spacing: 12px;
 
                         // 当前曲目标题与模式切换胶囊
-                        HorizontalLayout {
+                        if !root.exercise-presentation-mode : HorizontalLayout {
                             height: 28px;
                             spacing: 8px;
                             cross-axis-alignment: center;
@@ -1292,10 +1294,10 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        Rectangle { height: 1px; background: #f1f5f9; }
+                        if !root.exercise-presentation-mode : Rectangle { height: 1px; background: #f1f5f9; }
 
                         // 模式 0: 单独卡拉OK逐词字幕舞台
-                        if root.main-tab == 0 : SubtitleStage {
+                        if !root.exercise-presentation-mode && root.main-tab == 0 : SubtitleStage {
                             vertical-stretch: 1;
                             lines: root.lines;
                             active-word: root.active-word;
@@ -1304,8 +1306,8 @@ export component MainWindow inherits Window {
                             toggle-transcript() => { root.toggle-transcript(); }
                         }
 
-                        // 模式 1: 单独听力试题做题卡片
-                        if root.main-tab == 1 : ExerciseView {
+                        // 模式 1: 单独听力试题做题卡片（演示模式下全屏独占展示）
+                        if root.exercise-presentation-mode || root.main-tab == 1 : ExerciseView {
                             vertical-stretch: 1;
                             questions: root.current-exercises;
                             material-title: root.current-exercise-material-title;
@@ -1321,10 +1323,11 @@ export component MainWindow inherits Window {
                             open-manual-entry() => { root.open-manual-exercise-modal(); }
                             edit-question(num) => { root.edit-exercise-question(num); }
                             delete-question(num) => { root.delete-exercise-question(num); }
+                            toggle-presentation() => { root.toggle-presentation-mode(); }
                         }
 
                         // 模式 2: 双栏题文对照
-                        if root.main-tab == 2 : HorizontalLayout {
+                        if !root.exercise-presentation-mode && root.main-tab == 2 : HorizontalLayout {
                             vertical-stretch: 1;
                             spacing: 12px;
 
@@ -1344,6 +1347,7 @@ export component MainWindow inherits Window {
                                 open-manual-entry() => { root.open-manual-exercise-modal(); }
                                 edit-question(num) => { root.edit-exercise-question(num); }
                                 delete-question(num) => { root.delete-exercise-question(num); }
+                                toggle-presentation() => { root.toggle-presentation-mode(); }
                             }
 
                             SubtitleStage {
@@ -1357,7 +1361,7 @@ export component MainWindow inherits Window {
                         }
 
                         // 下一句弱化预览
-                        Rectangle {
+                        if !root.exercise-presentation-mode : Rectangle {
                             height: 44px;
                             background: #f8fafc;
                             border-radius: 6px;
@@ -1392,8 +1396,47 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // 底部控制与进度卡片
-                Rectangle {
+                // 底部控制与进度卡片（演示模式下仅显示进度条与暂停按钮）
+                if root.exercise-presentation-mode : Rectangle {
+                    height: 56px;
+                    background: white;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #e2e8f0;
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 14px;
+                        cross-axis-alignment: center;
+
+                        RiButton {
+                            primary: true;
+                            icon: root.playing ? Ri.pause : Ri.play;
+                            text: root.playing ? "暂停" : "播放";
+                            btn-height: 36px;
+                            clicked => { root.play-pause(); }
+                        }
+
+                        Text {
+                            text: root.time-display;
+                            color: #334155;
+                            font-size: 14px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Slider {
+                            horizontal-stretch: 1;
+                            value: root.position;
+                            minimum: 0;
+                            maximum: max(root.duration, 1);
+                            changed => { root.seek-to(self.value); }
+                        }
+                    }
+                }
+
+                if !root.exercise-presentation-mode : Rectangle {
                     height: root.compact-window ? 86px : 100px;
                     background: white;
                     border-radius: 8px;
