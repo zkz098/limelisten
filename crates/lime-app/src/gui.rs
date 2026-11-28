@@ -743,14 +743,14 @@ pub fn run() -> anyhow::Result<()> {
 /// `open`: 启动时直接加载的音频 / `.limed`（`limelisten <文件>`，便于“打开方式”与验收）。
 pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
-    let db_path = paths::data_dir().join("library.db");
+    let db_path = paths::data_dir().join("library.redb");
     let store = Rc::new(RefCell::new(Store::open(&db_path)?));
     let state = Rc::new(RefCell::new(GuiState {
         speed: 1.0,
         auto_pause: true,
         ..Default::default()
     }));
-    state.borrow_mut().progress_saver = Some(ProgressSaver::spawn(&db_path)?);
+    state.borrow_mut().progress_saver = Some(ProgressSaver::spawn(&store.borrow())?);
 
     // 启动后在后台按 LRU 清理过大的转写中间缓存，不阻塞首屏。
     std::thread::spawn(|| match paths::prune_cache() {

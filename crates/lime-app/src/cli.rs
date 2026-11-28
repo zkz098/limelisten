@@ -780,7 +780,7 @@ pub fn cmd_chapters(file: &str) -> Result<()> {
     let full = path.to_string_lossy().to_string();
     // Windows canonicalize 会带上 `\\?\` 扩展前缀，而入库时存的是普通路径
     let key = full.strip_prefix(r"\\?\").unwrap_or(&full).to_string();
-    let db_path = crate::paths::data_dir().join("library.db");
+    let db_path = crate::paths::data_dir().join("library.redb");
     if !db_path.is_file() {
         return Err(anyhow!(
             "本地库还不存在（{}）；先在 GUI 里打开一次该音频，或跑 --limed 生成缓存",

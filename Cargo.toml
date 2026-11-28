@@ -28,7 +28,7 @@ symphonia = { version = "0.6", default-features = false, features = [
 ] }
 cpal = "0.18"
 signalsmith-stretch = "0.1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+redb = "5"
 hound = "3.5"
 zstd = { version = "0.14", default-features = false }
 quick-xml = "0.42"
