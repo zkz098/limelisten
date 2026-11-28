@@ -93,10 +93,13 @@ export component MainWindow inherits Window {
     in-out property <int> wr-fixed-pause-ms: 1500;
     in-out property <bool> wr-loop-list: false;
     in-out property <bool> wr-hide-words: false;
+    in-out property <string> wr-preset-id: "";
+    in-out property <int> wr-preset-group: 0;
+    in-out property <int> wr-preset-total-groups: 0;
 
     // ---- 关于模态框与自更新 ----
     in-out property <bool> show-about-modal: false;
-    in-out property <string> app-version: "0.2.0";
+    in-out property <string> app-version: "0.2.1";
     in-out property <string> github-url: "https://github.com/zkz098/limelisten";
     in-out property <string> license-name: "GPL-3.0-or-later";
     in-out property <int> update-state: 0;
@@ -165,6 +168,8 @@ export component MainWindow inherits Window {
     callback wr-import-file();
     callback wr-extract-from-subtitles();
     callback wr-clear-input();
+    callback wr-select-preset(string);
+    callback wr-step-preset-group(int);
     callback wr-start-or-resume();
     callback wr-pause();
     callback wr-stop();
@@ -851,6 +856,9 @@ export component MainWindow inherits Window {
                                 tts-ready: root.tts-ready;
                                 tts-voice-label: root.tts-voice-label;
                                 has-subtitles: root.has-subtitles;
+                                preset-id: root.wr-preset-id;
+                                preset-group: root.wr-preset-group;
+                                preset-total-groups: root.wr-preset-total-groups;
                                 read-speed: root.wr-read-speed;
                                 repeat-count: root.wr-repeat-count;
                                 smart-pause: root.wr-smart-pause;
@@ -862,6 +870,8 @@ export component MainWindow inherits Window {
                                 import-file => { root.wr-import-file(); }
                                 extract-from-subtitles => { root.wr-extract-from-subtitles(); }
                                 clear-input => { root.wr-clear-input(); }
+                                select-preset(id) => { root.wr-select-preset(id); }
+                                step-preset-group(d) => { root.wr-step-preset-group(d); }
                                 start-or-resume => { root.wr-start-or-resume(); }
                                 pause-read => { root.wr-pause(); }
                                 stop-read => { root.wr-stop(); }
