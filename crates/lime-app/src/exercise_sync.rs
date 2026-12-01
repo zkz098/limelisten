@@ -15,28 +15,16 @@ pub fn resolve_exercise_sync(
 ) -> (u32, Option<u32>) {
     let cur_chap = chapters
         .iter()
-        .find(|c| pos_ms >= c.start_ms && pos_ms < c.end_ms);
+        .enumerate()
+        .find(|(_, c)| pos_ms >= c.start_ms && pos_ms < c.end_ms);
 
     match cur_chap {
-        Some(c) if c.is_material() => {
-            let ord = if c.title == lime_core::INTRO_TITLE {
-                0
-            } else {
-                c.ordinal.max(1)
-            };
-            (ord, None)
-        }
-        Some(c) => {
+        Some((idx, c)) if c.is_material() => (exercise_material_ordinal(chapters, idx), None),
+        Some((_, c)) => {
             let p_ord = c
                 .parent
-                .and_then(|p_idx| chapters.get(p_idx))
-                .map(|p| {
-                    if p.title == lime_core::INTRO_TITLE {
-                        0
-                    } else {
-                        p.ordinal.max(1)
-                    }
-                })
+                .filter(|&p_idx| chapters.get(p_idx).is_some_and(|p| p.is_material()))
+                .map(|p_idx| exercise_material_ordinal(chapters, p_idx))
                 .unwrap_or(1);
             let q_num = c
                 .title
@@ -47,6 +35,14 @@ pub fn resolve_exercise_sync(
         }
         None => (fallback_mat_ord, None),
     }
+}
+
+fn exercise_material_ordinal(chapters: &[Chapter], material_idx: usize) -> u32 {
+    chapters
+        .iter()
+        .take(material_idx + 1)
+        .filter(|c| c.is_material() && c.title.trim() != lime_core::INTRO_TITLE)
+        .count() as u32
 }
 
 /// 在演示模式下按方向翻页材料序号（1-based，钳位在 `1..=total`；若当前在引言 `0`，向后翻页进入材料 1）。
@@ -133,10 +129,10 @@ mod tests {
     #[test]
     fn sync_stays_on_parent_material_during_pass_subchapters() {
         let chapters = vec![
-            make_mat(0, 0, 0, 10_000, lime_core::INTRO_TITLE),
+            make_mat(0, 1, 0, 10_000, lime_core::INTRO_TITLE),
             make_pass(1, 1, 0, 2_000, 8_000),
-            make_mat(2, 1, 10_000, 30_000, "材料 1"),
-            make_mat(3, 2, 30_000, 70_000, "材料 2"),
+            make_mat(2, 2, 10_000, 30_000, "材料 1"),
+            make_mat(3, 3, 30_000, 70_000, "材料 2"),
             make_pass(4, 1, 3, 30_000, 50_000),
             make_pass(5, 2, 3, 50_000, 70_000),
         ];
