@@ -5,7 +5,7 @@ use crossbeam_channel::Receiver;
 use lime_audio::OneShotPlayer;
 use lime_tts::{TtsConfig, TtsService, DEFAULT_VOICE_ID};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct WordReadConfig {
@@ -159,19 +159,10 @@ fn ensure_service_and_player(
 }
 
 fn wait_or_cmd(rx: &Receiver<TtsCmd>, dur: Duration) -> Option<TtsCmd> {
-    let deadline = Instant::now() + dur;
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        match rx.recv_timeout(deadline - now) {
-            Ok(cmd) => return Some(cmd),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => return None,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                return Some(TtsCmd::StopRead)
-            }
-        }
+    match rx.recv_timeout(dur) {
+        Ok(cmd) => Some(cmd),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(TtsCmd::StopRead),
     }
 }
 
