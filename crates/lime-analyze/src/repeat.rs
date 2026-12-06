@@ -186,30 +186,46 @@ pub fn merge_tianjin_excess_materials(
         };
     }
 
-    let needed = non_intro.len() - target_material_count;
     let tail = &non_intro[params.keep_leading_materials..];
-    let feats: Vec<Option<LogMelSequence>> = tail
-        .iter()
-        .map(|&m| {
-            if is_material_locked(m, &list, &children) {
-                return None;
-            }
-            pcm_slice(list[m].start_ms, list[m].end_ms)
-                .map(|pcm| extract_log_mel(&pcm, sample_rate))
-        })
-        .collect();
+    let expected_tail_count = target_material_count.saturating_sub(params.keep_leading_materials);
+    let mut runs: Vec<Vec<usize>> = tail.iter().map(|&m| vec![m]).collect();
 
-    let chosen = select_pairwise_merges(
-        tail,
-        &feats,
-        &list,
-        &children,
-        needed,
-        target_material_count.saturating_sub(params.keep_leading_materials),
-        params.min_similarity,
-    );
+    // 1. 尾段若为极短结束语（如「听力部分到此结束」< 15s），先并入上一份长材料
+    fold_trailing_announcement(&mut runs, &list, &children, expected_tail_count);
 
-    if chosen.is_empty() {
+    // 2. 优先用 Log-Mel + DTW 声学相似度合并同一材料被拆开的两遍朗读
+    if runs.len() > expected_tail_count {
+        let feats: Vec<Option<LogMelSequence>> = runs
+            .iter()
+            .map(|r| {
+                if r.len() != 1 || is_material_locked(r[0], &list, &children) {
+                    return None;
+                }
+                pcm_slice(list[r[0]].start_ms, list[r[0]].end_ms)
+                    .map(|pcm| extract_log_mel(&pcm, sample_rate))
+            })
+            .collect();
+        let acoustic_pairs = select_acoustic_pairs(
+            &runs,
+            &feats,
+            &list,
+            &children,
+            runs.len() - expected_tail_count,
+            params.min_similarity,
+        );
+        apply_pair_merges(&mut runs, &acoustic_pairs);
+    }
+
+    // 3. 若仍多于目标材料数（常见于「中文引导语+读题时间」后接叮咚导致被拆成 短引导+长对话），
+    //    按 2:1 精确配对或「短引导 + 长正文」结构特征继续两两合并
+    if runs.len() > expected_tail_count {
+        let structural_pairs =
+            select_prompt_dialogue_pairs(&runs, &list, &children, expected_tail_count);
+        apply_pair_merges(&mut runs, &structural_pairs);
+    }
+
+    let merged = tail.len().saturating_sub(runs.len());
+    if merged == 0 {
         return RepeatMerge {
             chapters: list,
             merged: 0,
@@ -221,14 +237,11 @@ pub fn merge_tianjin_excess_materials(
         push_unmerged_material(&list, &children, m, &mut out);
     }
 
-    let mut idx = 0usize;
-    while idx < tail.len() {
-        if chosen.contains(&idx) && idx + 1 < tail.len() {
-            push_merged_run(&list, &[tail[idx], tail[idx + 1]], &mut out);
-            idx += 2;
+    for run in &runs {
+        if run.len() == 1 {
+            push_unmerged_material(&list, &children, run[0], &mut out);
         } else {
-            push_unmerged_material(&list, &children, tail[idx], &mut out);
-            idx += 1;
+            push_merged_run(&list, run, &mut out);
         }
     }
 
@@ -238,7 +251,7 @@ pub fn merge_tianjin_excess_materials(
 
     RepeatMerge {
         chapters: normalize_chapters(&out),
-        merged: chosen.len(),
+        merged,
     }
 }
 
@@ -302,34 +315,51 @@ fn push_merged_run(list: &[Chapter], run: &[usize], out: &mut Vec<Chapter>) {
     }
 }
 
-fn select_pairwise_merges(
-    tail: &[usize],
+fn run_duration_ms(run: &[usize], list: &[Chapter]) -> u64 {
+    let start = run.first().map(|&m| list[m].start_ms).unwrap_or(0);
+    let end = run.iter().map(|&m| list[m].end_ms).max().unwrap_or(start);
+    end.saturating_sub(start)
+}
+
+fn is_run_locked(run: &[usize], list: &[Chapter], children: &[Vec<usize>]) -> bool {
+    run.iter().any(|&m| is_material_locked(m, list, children))
+}
+
+fn fold_trailing_announcement(
+    runs: &mut Vec<Vec<usize>>,
+    list: &[Chapter],
+    children: &[Vec<usize>],
+    expected_tail_count: usize,
+) {
+    if runs.len() <= expected_tail_count || runs.len() < 2 {
+        return;
+    }
+    let last_idx = runs.len() - 1;
+    let prev_idx = runs.len() - 2;
+    if is_run_locked(&runs[last_idx], list, children)
+        || is_run_locked(&runs[prev_idx], list, children)
+    {
+        return;
+    }
+    let last_dur = run_duration_ms(&runs[last_idx], list);
+    let prev_dur = run_duration_ms(&runs[prev_idx], list);
+    if last_dur < 15_000 && prev_dur > 40_000 {
+        let last = runs.pop().unwrap();
+        runs[prev_idx].extend(last);
+    }
+}
+
+fn select_acoustic_pairs(
+    runs: &[Vec<usize>],
     feats: &[Option<LogMelSequence>],
     list: &[Chapter],
     children: &[Vec<usize>],
     needed: usize,
-    expected_tail_count: usize,
     min_similarity: f32,
 ) -> Vec<usize> {
     let mut candidates: Vec<(usize, f32)> = Vec::new();
-    let any_feats = feats.iter().any(|f| f.is_some());
-
-    if !any_feats && expected_tail_count > 0 && tail.len() == 2 * expected_tail_count {
-        // 无可用 PCM 缓存且尾段数量恰好是目标数的 2 倍：按顺序两两配对兜底
-        return (0..tail.len())
-            .step_by(2)
-            .filter(|&i| {
-                !is_material_locked(tail[i], list, children)
-                    && !is_material_locked(tail[i + 1], list, children)
-            })
-            .take(needed)
-            .collect();
-    }
-
-    for i in 0..tail.len().saturating_sub(1) {
-        if is_material_locked(tail[i], list, children)
-            || is_material_locked(tail[i + 1], list, children)
-        {
+    for i in 0..runs.len().saturating_sub(1) {
+        if is_run_locked(&runs[i], list, children) || is_run_locked(&runs[i + 1], list, children) {
             continue;
         }
         let (Some(fa), Some(fb)) = (&feats[i], &feats[i + 1]) else {
@@ -340,26 +370,87 @@ fn select_pairwise_merges(
             candidates.push((i, sim));
         }
     }
+    pick_non_overlapping_pairs(runs.len(), candidates, needed)
+}
 
+fn select_prompt_dialogue_pairs(
+    runs: &[Vec<usize>],
+    list: &[Chapter],
+    children: &[Vec<usize>],
+    expected_tail_count: usize,
+) -> Vec<usize> {
+    let needed = runs.len().saturating_sub(expected_tail_count);
+    if needed == 0 {
+        return Vec::new();
+    }
+    if expected_tail_count > 0 && runs.len() == 2 * expected_tail_count {
+        return (0..runs.len())
+            .step_by(2)
+            .filter(|&i| {
+                !is_run_locked(&runs[i], list, children)
+                    && !is_run_locked(&runs[i + 1], list, children)
+            })
+            .take(needed)
+            .collect();
+    }
+
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    for i in 0..runs.len().saturating_sub(1) {
+        if is_run_locked(&runs[i], list, children) || is_run_locked(&runs[i + 1], list, children) {
+            continue;
+        }
+        let d_prompt = run_duration_ms(&runs[i], list);
+        let d_body = run_duration_ms(&runs[i + 1], list);
+        if d_prompt > 0 && d_prompt < 65_000 && d_body >= 75_000 && d_body > d_prompt * 3 / 2 {
+            candidates.push((i, d_body as f32 / d_prompt as f32));
+        }
+    }
+    pick_non_overlapping_pairs(runs.len(), candidates, needed)
+}
+
+fn pick_non_overlapping_pairs(
+    len: usize,
+    mut candidates: Vec<(usize, f32)>,
+    needed: usize,
+) -> Vec<usize> {
     candidates.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-
-    let mut used = vec![false; tail.len()];
+    let mut used = vec![false; len];
     let mut chosen = Vec::new();
     for (i, _) in candidates {
         if chosen.len() >= needed {
             break;
         }
-        if !used[i] && !used[i + 1] {
+        if i + 1 < len && !used[i] && !used[i + 1] {
             used[i] = true;
             used[i + 1] = true;
             chosen.push(i);
         }
     }
     chosen
+}
+
+fn apply_pair_merges(runs: &mut Vec<Vec<usize>>, chosen: &[usize]) {
+    if chosen.is_empty() {
+        return;
+    }
+    let mut next_runs = Vec::with_capacity(runs.len() - chosen.len());
+    let mut i = 0usize;
+    while i < runs.len() {
+        if chosen.contains(&i) && i + 1 < runs.len() {
+            let mut merged = runs[i].clone();
+            merged.extend_from_slice(&runs[i + 1]);
+            next_runs.push(merged);
+            i += 2;
+        } else {
+            next_runs.push(runs[i].clone());
+            i += 1;
+        }
+    }
+    *runs = next_runs;
 }
 
 /// 一份材料时间范围内的英文词元（小写、只留 ASCII 字母数字）。
@@ -635,5 +726,47 @@ mod tests {
         assert_eq!(non_intro_mats[5].end_ms, 73_000);
         assert_eq!(non_intro_mats[6].start_ms, 80_000);
         assert_eq!(non_intro_mats[7].start_ms, 90_000);
+    }
+
+    #[test]
+    fn tianjin_merge_folds_prompt_dialogue_splits_and_trailing_closing() {
+        let mut intro = mat(0, 200, 62_400);
+        intro.title = INTRO_TITLE.into();
+        let chapters = vec![
+            intro,
+            mat(1, 63_100, 84_100),    // 材料 1
+            mat(2, 94_800, 116_300),   // 材料 2
+            mat(3, 126_800, 141_200),  // 材料 3
+            mat(4, 151_800, 171_600),  // 材料 4
+            mat(5, 182_100, 207_900),  // 材料 5
+            mat(6, 208_600, 268_100),  // 第二节引导+读题 (59.5s)
+            mat(7, 284_200, 464_400),  // Q6-8 对话 (180.2s)
+            mat(8, 483_100, 498_000),  // 引导+读题 (14.9s)
+            mat(9, 514_100, 648_600),  // Q9-11 对话 (134.5s)
+            mat(10, 664_500, 679_600), // 引导+读题 (15.1s)
+            mat(11, 700_900, 918_800), // Q12-15 独白 (217.9s)
+            mat(12, 939_900, 944_000), // 结束语 (4.1s)
+        ];
+
+        let rep = merge_tianjin_excess_materials(
+            &chapters,
+            8,
+            16_000,
+            |_, _| None,
+            &AcousticMergeParams::default(),
+        );
+        assert_eq!(rep.merged, 4);
+        let non_intro: Vec<&Chapter> = rep
+            .chapters
+            .iter()
+            .filter(|c| c.is_material() && c.title != INTRO_TITLE)
+            .collect();
+        assert_eq!(non_intro.len(), 8);
+        assert_eq!(non_intro[5].start_ms, 208_600);
+        assert_eq!(non_intro[5].end_ms, 464_400);
+        assert_eq!(non_intro[6].start_ms, 483_100);
+        assert_eq!(non_intro[6].end_ms, 648_600);
+        assert_eq!(non_intro[7].start_ms, 664_500);
+        assert_eq!(non_intro[7].end_ms, 944_000);
     }
 }
