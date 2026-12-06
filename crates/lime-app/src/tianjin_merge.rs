@@ -68,12 +68,65 @@ pub fn count_non_intro_materials(chapters: &[Chapter]) -> usize {
 }
 
 /// 生成导入试题后的状态栏提示文案。
-pub fn format_import_status(total_q: usize, merged_count: usize) -> String {
-    if merged_count > 0 {
-        format!("成功导入试题：共 {total_q} 题（已自动合并 {merged_count} 处重读材料）")
-    } else {
-        format!("成功导入试题：共 {total_q} 题")
+pub fn format_import_status(total_q: usize, merged_count: usize, incomplete: bool) -> String {
+    match (merged_count > 0, incomplete) {
+        (true, true) => {
+            format!("已导入 {total_q} 题（题目疑似不完整，已自动合并 {merged_count} 处重读材料）")
+        }
+        (false, true) => format!("已导入 {total_q} 题（题目疑似不完整，请检查）"),
+        (true, false) => {
+            format!("成功导入试题：共 {total_q} 题（已自动合并 {merged_count} 处重读材料）")
+        }
+        (false, false) => format!("成功导入试题：共 {total_q} 题"),
     }
+}
+
+/// 汇总导入结果，返回 `(题目疑似不完整警告, 状态栏文案)`。
+pub fn summarize_import_result(
+    mode: ExerciseMode,
+    parsed: &[MaterialExercise],
+    material_count: usize,
+    merged_count: usize,
+) -> (String, String) {
+    let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
+    let warning = mode
+        .check_completeness_warning(parsed, material_count)
+        .unwrap_or_default();
+    let status = format_import_status(total_q, merged_count, !warning.is_empty());
+    (warning, status)
+}
+
+/// 试题导入的纯逻辑结果（解析、可选天津重读合并、完整性警告与状态栏文案）。
+pub struct ImportOutcome {
+    pub parsed: Vec<MaterialExercise>,
+    pub merged_chapters: Option<Vec<Chapter>>,
+    pub warning: String,
+    pub status: String,
+}
+
+/// 解析试题文本、按需执行天津高考重读材料合并，并生成完整性警告与状态栏文案。
+pub fn prepare_exercise_import(
+    text: &str,
+    chapters: Option<&[Chapter]>,
+    audio_path: Option<&Path>,
+    mode: ExerciseMode,
+) -> Option<ImportOutcome> {
+    let material_count = chapters.map(count_non_intro_materials).unwrap_or(1);
+    let parsed = parse_exercises_for_mode(text, material_count, mode);
+    if parsed.is_empty() {
+        return None;
+    }
+    let rep = chapters.and_then(|chs| {
+        maybe_merge_tianjin_chapters(chs, parsed.len(), audio_path, mode, material_count)
+    });
+    let merged_count = rep.as_ref().map(|r| r.merged).unwrap_or(0);
+    let (warning, status) = summarize_import_result(mode, &parsed, material_count, merged_count);
+    Some(ImportOutcome {
+        parsed,
+        merged_chapters: rep.map(|r| r.chapters),
+        warning,
+        status,
+    })
 }
 
 fn open_or_export_16k_wav(audio_path: &Path) -> Option<Wav16kReader> {

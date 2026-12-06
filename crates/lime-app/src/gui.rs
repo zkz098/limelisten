@@ -144,7 +144,7 @@ impl Default for GuiState {
             engine: None,
             speed: 1.0,
             loop_count: 0,
-            auto_pause: true,
+            auto_pause: false,
             show_transcript: true,
             busy: Arc::new(AtomicBool::new(false)),
             media_list: Vec::new(),
@@ -748,7 +748,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     let store = Rc::new(RefCell::new(Store::open(&db_path)?));
     let state = Rc::new(RefCell::new(GuiState {
         speed: 1.0,
-        auto_pause: true,
+        auto_pause: false,
         ..Default::default()
     }));
     state.borrow_mut().progress_saver = Some(ProgressSaver::spawn(&store.borrow())?);
@@ -1662,6 +1662,15 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     {
+        let w = ui.as_weak();
+        ui.on_dismiss_exercise_warning(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_exercise_import_warning("".into());
+            }
+        });
+    }
+
+    {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_edit_exercise_question(move |num| {
@@ -2488,6 +2497,7 @@ fn load_or_analyze_media(
     ui.set_has_subtitles(false);
     ui.set_has_chapters(false);
     ui.set_has_exercises(false);
+    ui.set_exercise_import_warning("".into());
     ui.set_exercise_submitted(false);
     ui.set_current_exercises(ModelRc::new(VecModel::default()));
     ui.set_current_exercise_material_title("".into());
@@ -3276,59 +3286,44 @@ fn handle_submit_exercise_import(
         ui.set_exercise_import_error("请输入或粘贴试题内容".into());
         return;
     }
-    let (media_id, material_count) = {
-        let st = state.borrow();
-        let mat_count = st
-            .core
-            .as_ref()
-            .map(|c| crate::tianjin_merge::count_non_intro_materials(&c.chapters))
-            .unwrap_or(1);
-        (st.media_id, mat_count)
-    };
     let mode = ExerciseMode::from_index(ui.get_exercise_import_mode());
-    let parsed = crate::tianjin_merge::parse_exercises_for_mode(&text, material_count, mode);
-    if parsed.is_empty() {
+    let outcome = {
+        let st = state.borrow();
+        let chapters = st.core.as_ref().map(|c| c.chapters.as_slice());
+        crate::tianjin_merge::prepare_exercise_import(&text, chapters, st.path.as_deref(), mode)
+    };
+    let Some(outcome) = outcome else {
         ui.set_exercise_import_error(
             "未能识别出试题，请确保包含题号（如 1.）和选项（如 A. B.）".into(),
         );
         return;
-    }
-    let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
-    let mut merged_count = 0usize;
+    };
     {
         let mut st = state.borrow_mut();
-        let rep = st.core.as_ref().and_then(|c| {
-            crate::tianjin_merge::maybe_merge_tianjin_chapters(
-                &c.chapters,
-                parsed.len(),
-                st.path.as_deref(),
-                mode,
-                material_count,
-            )
-        });
-        if let Some(rep) = rep {
-            merged_count = rep.merged;
+        let media_id = st.media_id;
+        if let Some(chapters) = outcome.merged_chapters {
             let keep_seq = st
                 .core
                 .as_ref()
                 .and_then(|c| c.chapters.get(ui.get_current().max(0) as usize))
                 .map(|c| c.seq)
                 .unwrap_or(0);
-            let updated = save_and_reload_chapters(store, media_id, rep.chapters);
+            let updated = save_and_reload_chapters(store, media_id, chapters);
             reload_chapters(ui, &mut st, updated, keep_seq);
         }
         if let Some(mid) = media_id {
-            let _ = store.borrow().save_exercises(mid, &parsed);
+            let _ = store.borrow().save_exercises(mid, &outcome.parsed);
         }
-        apply_imported_exercises(ui, &mut st, parsed);
+        apply_imported_exercises(ui, &mut st, outcome.parsed);
     }
     ui.set_show_exercise_modal(false);
     ui.set_exercise_import_error("".into());
     ui.set_exercise_import_notice("".into());
+    ui.set_exercise_import_warning(outcome.warning.into());
     ui.set_exercise_import_text("".into());
     ui.set_exercise_import_loading(false);
     ui.set_main_tab(1);
-    ui.set_status(crate::tianjin_merge::format_import_status(total_q, merged_count).into());
+    ui.set_status(outcome.status.into());
 }
 
 fn apply_imported_exercises(ui: &MainWindow, st: &mut GuiState, parsed: Vec<MaterialExercise>) {

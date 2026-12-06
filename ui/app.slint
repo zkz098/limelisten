@@ -49,7 +49,7 @@ export component MainWindow inherits Window {
     in-out property <float> duration: 1;
     in-out property <bool> playing: false;
     in-out property <int> loop-count: 0;
-    in-out property <bool> auto-pause: true;
+    in-out property <bool> auto-pause: false;
     in-out property <float> transcribe-progress: -1;
     in-out property <bool> has-subtitles: false;
     in-out property <bool> show-transcript: true;
@@ -121,6 +121,7 @@ export component MainWindow inherits Window {
     in-out property <string> exercise-import-text: "";
     in-out property <string> exercise-import-error: "";
     in-out property <string> exercise-import-notice: "";
+    in-out property <string> exercise-import-warning: "";
     in-out property <bool> exercise-import-loading: false;
     in-out property <bool> exercise-listening-only: true;
     in-out property <int> exercise-import-mode: 0;
@@ -192,6 +193,7 @@ export component MainWindow inherits Window {
     callback open-exercise-modal();
     callback open-manual-exercise-modal();
     callback close-exercise-modal();
+    callback dismiss-exercise-warning();
     callback submit-exercise-import(string);
     callback pick-exercise-file();
     callback select-ocr-paper(int);
@@ -806,6 +808,7 @@ export component MainWindow inherits Window {
                                 material-title: root.current-exercise-material-title;
                                 submitted: root.exercise-submitted;
                                 has-exercises: root.has-exercises;
+                                warning-message: root.exercise-import-warning;
                                 presentation-mode <=> root.exercise-presentation-mode;
                                 select-option(num, opt) => { root.select-question-option(num, opt); }
                                 toggle-submitted() => { root.toggle-exercise-submitted(); }
@@ -817,6 +820,7 @@ export component MainWindow inherits Window {
                                 edit-question(num) => { root.edit-exercise-question(num); }
                                 delete-question(num) => { root.delete-exercise-question(num); }
                                 toggle-presentation() => { root.toggle-presentation-mode(); }
+                                dismiss-warning() => { root.dismiss-exercise-warning(); }
                             }
 
                             if !root.exercise-presentation-mode && root.main-tab == 2 : HorizontalLayout {
@@ -828,6 +832,7 @@ export component MainWindow inherits Window {
                                     material-title: root.current-exercise-material-title;
                                     submitted: root.exercise-submitted;
                                     has-exercises: root.has-exercises;
+                                    warning-message: root.exercise-import-warning;
                                     presentation-mode <=> root.exercise-presentation-mode;
                                     select-option(num, opt) => { root.select-question-option(num, opt); }
                                     toggle-submitted() => { root.toggle-exercise-submitted(); }
@@ -839,6 +844,7 @@ export component MainWindow inherits Window {
                                     edit-question(num) => { root.edit-exercise-question(num); }
                                     delete-question(num) => { root.delete-exercise-question(num); }
                                     toggle-presentation() => { root.toggle-presentation-mode(); }
+                                    dismiss-warning() => { root.dismiss-exercise-warning(); }
                                 }
                                 Rectangle { width: 1px; background: Theme.border-light; }
                                 SubtitleStage {

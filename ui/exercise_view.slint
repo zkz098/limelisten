@@ -156,6 +156,7 @@ export component ExerciseView inherits Rectangle {
     in property <string> material-title: "";
     in property <bool> submitted: false;
     in property <bool> has-exercises: false;
+    in property <string> warning-message: "";
     in-out property <bool> presentation-mode: false;
     callback select-option(int, string);
     callback toggle-submitted();
@@ -167,6 +168,7 @@ export component ExerciseView inherits Rectangle {
     callback edit-question(int);
     callback delete-question(int);
     callback toggle-presentation();
+    callback dismiss-warning();
 
     property <int> q-count: root.questions.length;
     property <int> pres-cols: !root.presentation-mode || root.q-count <= 1 ? 1 :
@@ -240,6 +242,40 @@ export component ExerciseView inherits Rectangle {
             }
         }
         Rectangle { height: 1px; background: Theme.border-light; }
+
+        if root.warning-message != "" && !root.presentation-mode : Rectangle {
+            background: Theme.warning-soft;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.warning-border;
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 10px;
+                padding-top: 8px; padding-bottom: 8px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                RiIcon { icon: Ri.info; icon-size: 15px; icon-color: Theme.warning; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.warning-message;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.warning-text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+                RiButton {
+                    text: "重新导入";
+                    btn-height: 24px;
+                    clicked => { root.open-import(); }
+                }
+                RiButton {
+                    icon: Ri.close;
+                    btn-height: 24px;
+                    h-pad: 6px;
+                    clicked => { root.dismiss-warning(); }
+                }
+            }
+        }
 
         // 空状态
         if root.questions.length == 0 : Rectangle {

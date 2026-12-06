@@ -27,6 +27,16 @@ impl ExerciseMode {
         }
     }
 
+    /// 模式展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动识别",
+            Self::TianjinGaokao => "天津高考",
+            Self::NationalGaokao => "全国高考",
+            Self::Cet => "四六级",
+        }
+    }
+
     /// 该模式下的听力最大题号；超出此题号（如阅读理解第 16/21/26 题）将自动截断。
     pub fn max_question_num(self) -> Option<u32> {
         match self {
@@ -105,6 +115,58 @@ impl ExerciseMode {
                 groups
             }
         }
+    }
+
+    /// 检查已导入试题的数量或题号是否存在疑似不完整/异常，返回提示文案。
+    pub fn check_completeness_warning(
+        self,
+        exercises: &[crate::MaterialExercise],
+        material_count: usize,
+    ) -> Option<String> {
+        let total_q: usize = exercises.iter().map(|m| m.questions.len()).sum();
+        if total_q == 0 {
+            return None;
+        }
+        if let Some(expected) = self.max_question_num() {
+            let expected = expected as usize;
+            if total_q < expected {
+                return Some(format!(
+                    "题目疑似不完整：{}模式通常为 {} 题，实际仅导入 {} 题，请检查试题文本或重新导入",
+                    self.label(),
+                    expected,
+                    total_q
+                ));
+            }
+            if total_q > expected {
+                return Some(format!(
+                    "题目数量疑似异常：{}模式通常为 {} 题，实际导入 {} 题，请检查",
+                    self.label(),
+                    expected,
+                    total_q
+                ));
+            }
+        }
+        if material_count > 1 && total_q < material_count {
+            return Some(format!(
+                "题目疑似不完整：当前音频共 {material_count} 段材料，但仅导入 {total_q} 题，请检查是否遗漏"
+            ));
+        }
+        let mut nums: Vec<u32> = exercises
+            .iter()
+            .flat_map(|m| m.questions.iter().map(|q| q.num))
+            .collect();
+        nums.sort_unstable();
+        nums.dedup();
+        if let (Some(&min_n), Some(&max_n)) = (nums.first(), nums.last()) {
+            let span = (max_n - min_n + 1) as usize;
+            if span > nums.len() {
+                return Some(format!(
+                    "题目疑似不完整：题号存在跳号（第 {min_n}~{max_n} 题仅识别到 {} 题），请检查是否遗漏",
+                    nums.len()
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -345,5 +407,40 @@ mod tests {
         let parsed = ExerciseParser::parse_with_mode(&text, 8, ExerciseMode::TianjinGaokao);
         let total: usize = parsed.iter().map(|m| m.questions.len()).sum();
         assert_eq!(total, 15, "题号重置为 1 时应停止解析");
+        assert!(ExerciseMode::TianjinGaokao
+            .check_completeness_warning(&parsed, 8)
+            .is_none());
+    }
+
+    #[test]
+    fn tianjin_mode_warns_when_fewer_than_15_questions() {
+        let mut text = String::new();
+        for i in 1..=4 {
+            text.push_str(&format!("{i}. Q{i}?\nA. A\nB. B\nC. C\n"));
+        }
+        let parsed = ExerciseParser::parse_with_mode(&text, 8, ExerciseMode::TianjinGaokao);
+        let warn = ExerciseMode::TianjinGaokao
+            .check_completeness_warning(&parsed, 8)
+            .expect("should warn when only 4 questions imported in Tianjin mode");
+        assert!(warn.contains("题目疑似不完整"));
+        assert!(warn.contains("15"));
+        assert!(warn.contains("4"));
+    }
+
+    #[test]
+    fn auto_mode_warns_on_material_mismatch_or_question_gap() {
+        let text = "1. Q1?\nA. A\nB. B\nC. C\n\n3. Q3?\nA. A\nB. B\nC. C\n";
+        let parsed = ExerciseParser::parse_with_mode(text, 1, ExerciseMode::Auto);
+        let warn = ExerciseMode::Auto
+            .check_completeness_warning(&parsed, 1)
+            .expect("should warn on question number gap");
+        assert!(warn.contains("跳号"));
+
+        let text_ok = "1. Q1?\nA. A\nB. B\nC. C\n\n2. Q2?\nA. A\nB. B\nC. C\n";
+        let parsed_ok = ExerciseParser::parse_with_mode(text_ok, 5, ExerciseMode::Auto);
+        let warn_mat = ExerciseMode::Auto
+            .check_completeness_warning(&parsed_ok, 5)
+            .expect("should warn when questions < materials");
+        assert!(warn_mat.contains("5 段材料"));
     }
 }
