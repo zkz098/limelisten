@@ -16,7 +16,8 @@
 //! 合并结果：一份 `Material` 覆盖两遍，两个「第 1 遍 / 第 2 遍」`Question` 子章节
 //! （人工锁定的材料不参与合并）。
 
-use lime_core::{normalize_chapters, Chapter, ChapterLevel, Sentence};
+use crate::acoustic::{extract_log_mel, log_mel_dtw_similarity, LogMelSequence};
+use lime_core::{normalize_chapters, Chapter, ChapterLevel, Sentence, INTRO_TITLE};
 use std::collections::HashMap;
 
 /// 重复检测参数。
@@ -114,41 +115,16 @@ pub fn merge_repeated_materials_with(
         }
 
         // 人工锁定时不合并（尊重用户修正）
-        let locked = run
-            .iter()
-            .any(|&m| list[m].locked || children[m].iter().any(|&q| list[q].locked));
+        let locked = run.iter().any(|&m| is_material_locked(m, &list, &children));
         if run.len() == 1 || locked {
             for &m in &run {
-                out.push(list[m].clone());
-                for &q in &children[m] {
-                    out.push(list[q].clone());
-                }
+                push_unmerged_material(&list, &children, m, &mut out);
             }
             continue;
         }
 
         merged += run.len() - 1;
-        let mut mat = list[mi].clone();
-        mat.start_ms = list[mi].start_ms;
-        mat.end_ms = run
-            .iter()
-            .map(|&m| list[m].end_ms)
-            .max()
-            .unwrap_or(list[mi].end_ms);
-        mat.level = ChapterLevel::Material;
-        mat.parent = None;
-        mat.locked = false;
-        out.push(mat);
-        // 每一遍降级为一个题级子章节，标题「第 N 遍」（normalize 不会改写它）
-        for (r, &m) in run.iter().enumerate() {
-            let mut q = list[m].clone();
-            q.level = ChapterLevel::Question;
-            q.parent = None;
-            q.ordinal = r as u32 + 1;
-            q.title = format!("第 {} 遍", r + 1);
-            q.locked = false;
-            out.push(q);
-        }
+        push_merged_run(&list, &run, &mut out);
     }
 
     for &i in &loose {
@@ -159,6 +135,231 @@ pub fn merge_repeated_materials_with(
         chapters: normalize_chapters(&out),
         merged,
     }
+}
+
+/// 针对天津高考等“前 N 份短对话单遍、后续材料可能因重读叮咚被拆成两段”的声学两两合并参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcousticMergeParams {
+    /// 保留前多少份非引言材料不参与合并（天津高考为 5）。
+    pub keep_leading_materials: usize,
+    /// Log-Mel DTW 声学相似度最低阈值。
+    pub min_similarity: f32,
+}
+
+impl Default for AcousticMergeParams {
+    fn default() -> Self {
+        Self {
+            keep_leading_materials: 5,
+            min_similarity: 0.55,
+        }
+    }
+}
+
+/// 不依赖 Whisper：当非引言材料数多于 `target_material_count` 时，
+/// 对前 `keep_leading_materials` 份之后的材料按声学相似度尝试两两合并。
+pub fn merge_tianjin_excess_materials(
+    chapters: &[Chapter],
+    target_material_count: usize,
+    sample_rate: u32,
+    mut pcm_slice: impl FnMut(u64, u64) -> Option<Vec<f32>>,
+    params: &AcousticMergeParams,
+) -> RepeatMerge {
+    let list = normalize_chapters(chapters);
+    if list.is_empty() {
+        return RepeatMerge {
+            chapters: list,
+            merged: 0,
+        };
+    }
+
+    let (children, loose, mats) = partition_chapters(&list);
+    let intro_offset = mats
+        .first()
+        .is_some_and(|&i| list[i].title.trim() == INTRO_TITLE) as usize;
+    let non_intro = &mats[intro_offset..];
+
+    if non_intro.len() <= target_material_count || non_intro.len() <= params.keep_leading_materials
+    {
+        return RepeatMerge {
+            chapters: list,
+            merged: 0,
+        };
+    }
+
+    let needed = non_intro.len() - target_material_count;
+    let tail = &non_intro[params.keep_leading_materials..];
+    let feats: Vec<Option<LogMelSequence>> = tail
+        .iter()
+        .map(|&m| {
+            if is_material_locked(m, &list, &children) {
+                return None;
+            }
+            pcm_slice(list[m].start_ms, list[m].end_ms)
+                .map(|pcm| extract_log_mel(&pcm, sample_rate))
+        })
+        .collect();
+
+    let chosen = select_pairwise_merges(
+        tail,
+        &feats,
+        &list,
+        &children,
+        needed,
+        target_material_count.saturating_sub(params.keep_leading_materials),
+        params.min_similarity,
+    );
+
+    if chosen.is_empty() {
+        return RepeatMerge {
+            chapters: list,
+            merged: 0,
+        };
+    }
+
+    let mut out = Vec::with_capacity(list.len());
+    for &m in &mats[..intro_offset + params.keep_leading_materials] {
+        push_unmerged_material(&list, &children, m, &mut out);
+    }
+
+    let mut idx = 0usize;
+    while idx < tail.len() {
+        if chosen.contains(&idx) && idx + 1 < tail.len() {
+            push_merged_run(&list, &[tail[idx], tail[idx + 1]], &mut out);
+            idx += 2;
+        } else {
+            push_unmerged_material(&list, &children, tail[idx], &mut out);
+            idx += 1;
+        }
+    }
+
+    for &i in &loose {
+        out.push(list[i].clone());
+    }
+
+    RepeatMerge {
+        chapters: normalize_chapters(&out),
+        merged: chosen.len(),
+    }
+}
+
+fn partition_chapters(list: &[Chapter]) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+    let n = list.len();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut loose: Vec<usize> = Vec::new();
+    let mut mats: Vec<usize> = Vec::new();
+    for (i, item) in list.iter().enumerate() {
+        if item.is_material() {
+            mats.push(i);
+            continue;
+        }
+        match item.parent {
+            Some(m) if m < n => children[m].push(i),
+            _ => loose.push(i),
+        }
+    }
+    (children, loose, mats)
+}
+
+fn is_material_locked(m: usize, list: &[Chapter], children: &[Vec<usize>]) -> bool {
+    list[m].locked || children[m].iter().any(|&q| list[q].locked)
+}
+
+fn push_unmerged_material(
+    list: &[Chapter],
+    children: &[Vec<usize>],
+    m: usize,
+    out: &mut Vec<Chapter>,
+) {
+    out.push(list[m].clone());
+    for &q in &children[m] {
+        out.push(list[q].clone());
+    }
+}
+
+fn push_merged_run(list: &[Chapter], run: &[usize], out: &mut Vec<Chapter>) {
+    let first = run[0];
+    let mut mat = list[first].clone();
+    mat.start_ms = list[first].start_ms;
+    mat.end_ms = run
+        .iter()
+        .map(|&m| list[m].end_ms)
+        .max()
+        .unwrap_or(list[first].end_ms);
+    mat.level = ChapterLevel::Material;
+    mat.parent = None;
+    mat.locked = false;
+    out.push(mat);
+
+    // 每一遍降级为一个题级子章节，标题「第 N 遍」（normalize 不会改写它）
+    for (r, &m) in run.iter().enumerate() {
+        let mut q = list[m].clone();
+        q.level = ChapterLevel::Question;
+        q.parent = None;
+        q.ordinal = r as u32 + 1;
+        q.title = format!("第 {} 遍", r + 1);
+        q.locked = false;
+        out.push(q);
+    }
+}
+
+fn select_pairwise_merges(
+    tail: &[usize],
+    feats: &[Option<LogMelSequence>],
+    list: &[Chapter],
+    children: &[Vec<usize>],
+    needed: usize,
+    expected_tail_count: usize,
+    min_similarity: f32,
+) -> Vec<usize> {
+    let mut candidates: Vec<(usize, f32)> = Vec::new();
+    let any_feats = feats.iter().any(|f| f.is_some());
+
+    if !any_feats && expected_tail_count > 0 && tail.len() == 2 * expected_tail_count {
+        // 无可用 PCM 缓存且尾段数量恰好是目标数的 2 倍：按顺序两两配对兜底
+        return (0..tail.len())
+            .step_by(2)
+            .filter(|&i| {
+                !is_material_locked(tail[i], list, children)
+                    && !is_material_locked(tail[i + 1], list, children)
+            })
+            .take(needed)
+            .collect();
+    }
+
+    for i in 0..tail.len().saturating_sub(1) {
+        if is_material_locked(tail[i], list, children)
+            || is_material_locked(tail[i + 1], list, children)
+        {
+            continue;
+        }
+        let (Some(fa), Some(fb)) = (&feats[i], &feats[i + 1]) else {
+            continue;
+        };
+        let sim = log_mel_dtw_similarity(fa, fb);
+        if sim >= min_similarity {
+            candidates.push((i, sim));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut used = vec![false; tail.len()];
+    let mut chosen = Vec::new();
+    for (i, _) in candidates {
+        if chosen.len() >= needed {
+            break;
+        }
+        if !used[i] && !used[i + 1] {
+            used[i] = true;
+            used[i + 1] = true;
+            chosen.push(i);
+        }
+    }
+    chosen
 }
 
 /// 一份材料时间范围内的英文词元（小写、只留 ASCII 字母数字）。
@@ -363,5 +564,76 @@ mod tests {
         let rep = merge_repeated_materials_with(&chapters, &sentences, &RepeatParams::default());
         assert_eq!(rep.merged, 0);
         assert_eq!(rep.chapters.iter().filter(|c| c.is_material()).count(), 2);
+    }
+
+    fn synth_tone(sr: u32, freqs: &[(f32, f32)], dur_s: f32) -> Vec<f32> {
+        let n = (sr as f32 * dur_s) as usize;
+        let seg_len = (n / freqs.len().max(1)).max(1);
+        (0..n)
+            .map(|i| {
+                let (f1, f2) = freqs[(i / seg_len).min(freqs.len() - 1)];
+                let t = i as f32 / sr as f32;
+                let env = (2.0 * std::f32::consts::PI * 3.0 * t).sin().abs();
+                env * (0.6 * (2.0 * std::f32::consts::PI * f1 * t).sin()
+                    + 0.4 * (2.0 * std::f32::consts::PI * f2 * t).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tianjin_merge_only_merges_similar_pairs_after_material_5() {
+        let sr = 16_000u32;
+        let mut intro = mat(0, 0, 5_000);
+        intro.title = INTRO_TITLE.into();
+        let mut chapters = vec![intro];
+        // 材料 1..=5（短对话）+ 材料 6..=9（其中 6 和 7 为同一段重读，8 和 9 为两段不同材料）
+        for i in 1..=9u32 {
+            let start = i as u64 * 10_000;
+            chapters.push(mat(i, start, start + 3_000));
+        }
+
+        let pat_a = [
+            (220.0, 900.0),
+            (440.0, 1800.0),
+            (310.0, 1300.0),
+            (520.0, 2400.0),
+        ];
+        let pat_b = [
+            (1400.0, 3200.0),
+            (900.0, 2600.0),
+            (1800.0, 3600.0),
+            (1100.0, 2900.0),
+        ];
+        let pat_c = [
+            (300.0, 1100.0),
+            (650.0, 2100.0),
+            (410.0, 1500.0),
+            (750.0, 2300.0),
+        ];
+
+        let rep = merge_tianjin_excess_materials(
+            &chapters,
+            8,
+            sr,
+            |start_ms, _end_ms| match start_ms {
+                60_000 | 70_000 => Some(synth_tone(sr, &pat_a, 2.0)),
+                80_000 => Some(synth_tone(sr, &pat_b, 2.0)),
+                90_000 => Some(synth_tone(sr, &pat_c, 2.0)),
+                _ => None,
+            },
+            &AcousticMergeParams::default(),
+        );
+
+        assert_eq!(rep.merged, 1);
+        let non_intro_mats: Vec<&Chapter> = rep
+            .chapters
+            .iter()
+            .filter(|c| c.is_material() && c.title != INTRO_TITLE)
+            .collect();
+        assert_eq!(non_intro_mats.len(), 8);
+        assert_eq!(non_intro_mats[5].start_ms, 60_000);
+        assert_eq!(non_intro_mats[5].end_ms, 73_000);
+        assert_eq!(non_intro_mats[6].start_ms, 80_000);
+        assert_eq!(non_intro_mats[7].start_ms, 90_000);
     }
 }

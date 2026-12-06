@@ -8,15 +8,18 @@
 
 use lime_core::{normalize_chapters, Chapter, ChapterLevel, ChapterSource};
 
+pub mod acoustic;
 pub mod chime;
 pub mod repeat;
 pub mod snap;
 
+pub use acoustic::{extract_log_mel, log_mel_dtw_similarity, LogMelSequence};
 pub use chime::{
     detect_chimes, detect_chimes_from_envelopes, BandEnvelopeAccumulator, Chime, ChimeParams,
 };
 pub use repeat::{
-    merge_repeated_materials, merge_repeated_materials_with, RepeatMerge, RepeatParams,
+    merge_repeated_materials, merge_repeated_materials_with, merge_tianjin_excess_materials,
+    AcousticMergeParams, RepeatMerge, RepeatParams,
 };
 
 /// 分析参数（可在参数面板里调，用于"只给参数面板重跑"的修正路径）。

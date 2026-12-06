@@ -18,6 +18,7 @@ mod download;
 mod exercise_sync;
 mod gui;
 mod paths;
+mod tianjin_merge;
 mod tts;
 mod tts_session;
 mod updater;

@@ -17,8 +17,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use lime_audio::Engine;
 use lime_core::{
     find_accompanying_audio, find_matching_limed, normalize_chapters, Chapter, ChapterSource,
-    ExerciseMode, ExerciseParser, ExerciseQuestion, LimedFile, LimedMeta, MaterialExercise,
-    Sentence, Word,
+    ExerciseMode, ExerciseQuestion, LimedFile, LimedMeta, MaterialExercise, Sentence, Word,
 };
 use lime_store::{MediaItem, MediaUpsert, ProgressSaver, Store};
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -1957,49 +1956,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let store = store.clone();
         ui.on_submit_exercise_import(move |text_slint| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let text = text_slint.to_string();
-            if text.trim().is_empty() {
-                ui.set_exercise_import_error("请输入或粘贴试题内容".into());
-                return;
-            }
-
-            let (media_id, material_count) = {
-                let st = state.borrow();
-                let mat_count = st
-                    .core
-                    .as_ref()
-                    .map(|c| {
-                        c.chapters
-                            .iter()
-                            .filter(|ch| ch.is_material() && ch.title != lime_core::INTRO_TITLE)
-                            .count()
-                    })
-                    .unwrap_or(1);
-                (st.media_id, mat_count)
-            };
-            let mode = ExerciseMode::from_index(ui.get_exercise_import_mode());
-            let parsed = ExerciseParser::parse_with_mode(&text, material_count, mode);
-            if parsed.is_empty() {
-                ui.set_exercise_import_error(
-                    "未能识别出试题，请确保包含题号（如 1.）和选项（如 A. B.）".into(),
-                );
-                return;
-            }
-            let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
-            {
-                let mut st = state.borrow_mut();
-                if let Some(mid) = media_id {
-                    let _ = store.borrow().save_exercises(mid, &parsed);
-                }
-                apply_imported_exercises(&ui, &mut st, parsed);
-            }
-            ui.set_show_exercise_modal(false);
-            ui.set_exercise_import_error("".into());
-            ui.set_exercise_import_notice("".into());
-            ui.set_exercise_import_text("".into());
-            ui.set_exercise_import_loading(false);
-            ui.set_main_tab(1);
-            ui.set_status(format!("成功导入试题：共 {total_q} 题").into());
+            handle_submit_exercise_import(&ui, &state, &store, text_slint.to_string());
         });
     }
 
@@ -3314,6 +3271,71 @@ fn select_chapter_row(ui: &MainWindow, st: &mut GuiState, idx: i32) {
     }
 }
 
+fn handle_submit_exercise_import(
+    ui: &MainWindow,
+    state: &Rc<RefCell<GuiState>>,
+    store: &Rc<RefCell<Store>>,
+    text: String,
+) {
+    if text.trim().is_empty() {
+        ui.set_exercise_import_error("请输入或粘贴试题内容".into());
+        return;
+    }
+    let (media_id, material_count) = {
+        let st = state.borrow();
+        let mat_count = st
+            .core
+            .as_ref()
+            .map(|c| crate::tianjin_merge::count_non_intro_materials(&c.chapters))
+            .unwrap_or(1);
+        (st.media_id, mat_count)
+    };
+    let mode = ExerciseMode::from_index(ui.get_exercise_import_mode());
+    let parsed = crate::tianjin_merge::parse_exercises_for_mode(&text, material_count, mode);
+    if parsed.is_empty() {
+        ui.set_exercise_import_error(
+            "未能识别出试题，请确保包含题号（如 1.）和选项（如 A. B.）".into(),
+        );
+        return;
+    }
+    let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
+    let mut merged_count = 0usize;
+    {
+        let mut st = state.borrow_mut();
+        let rep = st.core.as_ref().and_then(|c| {
+            crate::tianjin_merge::maybe_merge_tianjin_chapters(
+                &c.chapters,
+                parsed.len(),
+                st.path.as_deref(),
+                mode,
+                material_count,
+            )
+        });
+        if let Some(rep) = rep {
+            merged_count = rep.merged;
+            let keep_seq = st
+                .core
+                .as_ref()
+                .and_then(|c| c.chapters.get(ui.get_current().max(0) as usize))
+                .map(|c| c.seq)
+                .unwrap_or(0);
+            let updated = save_and_reload_chapters(store, media_id, rep.chapters);
+            reload_chapters(ui, &mut st, updated, keep_seq);
+        }
+        if let Some(mid) = media_id {
+            let _ = store.borrow().save_exercises(mid, &parsed);
+        }
+        apply_imported_exercises(ui, &mut st, parsed);
+    }
+    ui.set_show_exercise_modal(false);
+    ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_notice("".into());
+    ui.set_exercise_import_text("".into());
+    ui.set_exercise_import_loading(false);
+    ui.set_main_tab(1);
+    ui.set_status(crate::tianjin_merge::format_import_status(total_q, merged_count).into());
+}
+
 fn apply_imported_exercises(ui: &MainWindow, st: &mut GuiState, parsed: Vec<MaterialExercise>) {
     st.exercises = parsed;
     st.user_answers.clear();
@@ -3636,7 +3658,7 @@ A. At 8:00.  B. At 9:00.
 Key: B
 "#;
         // 1. 解析
-        let exercises = ExerciseParser::parse(text, 2);
+        let exercises = lime_core::ExerciseParser::parse(text, 2);
         assert_eq!(exercises.len(), 2);
         assert_eq!(exercises[0].material_ordinal, 1);
         assert_eq!(exercises[0].questions.len(), 1);
