@@ -227,7 +227,7 @@ export component MainWindow inherits Window {
     property <bool> rail-compact: root.nav-collapsed || root.compact-window;
 
     HorizontalLayout {
-        padding: root.exercise-presentation-mode ? 14px : 0px;
+        padding: root.exercise-presentation-mode ? 10px : 0px;
         spacing: 0px;
 
         // ================= 1. Argon 左侧导航栏 =================
@@ -737,7 +737,7 @@ export component MainWindow inherits Window {
 
                 // ---------------- 右侧主舞台与播放器底座 ----------------
                 VerticalLayout {
-                    spacing: 14px;
+                    spacing: root.exercise-presentation-mode ? 10px : 14px;
                     vertical-stretch: 1;
                     horizontal-stretch: 1;
 
@@ -750,7 +750,7 @@ export component MainWindow inherits Window {
                         border-color: Theme.border-light;
 
                         VerticalLayout {
-                            padding: 18px;
+                            padding: root.exercise-presentation-mode ? 4px : 18px;
                             spacing: 12px;
 
                             // 舞台顶部上下文操作条（仅在需要时显示，无冗余视图Tab）
@@ -919,16 +919,16 @@ export component MainWindow inherits Window {
 
                     // 演示模式底部极简控制条
                     if root.exercise-presentation-mode : Rectangle {
-                        height: 58px;
+                        height: 50px;
                         background: Theme.bg-card;
                         border-radius: 12px;
                         border-width: 1px;
                         border-color: Theme.border-light;
                         HorizontalLayout {
-                            padding-left: 18px; padding-right: 18px; spacing: 14px; cross-axis-alignment: center;
+                            padding-left: 16px; padding-right: 16px; spacing: 14px; cross-axis-alignment: center;
                             RiButton {
                                 primary: true; icon: root.playing ? Ri.pause : Ri.play;
-                                text: root.playing ? "暂停" : "播放"; btn-height: 36px;
+                                text: root.playing ? "暂停" : "播放"; btn-height: 34px;
                                 clicked => { root.play-pause(); }
                             }
                             Text { text: root.time-display; color: Theme.text-main; font-size: 14px; font-weight: 600; vertical-alignment: center; }
