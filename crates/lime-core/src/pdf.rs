@@ -1,0 +1,144 @@
+//! 扫描版 PDF 内嵌高清 JPEG 页面图像提取器（零外部依赖）。
+//!
+//! 针对扫描版试卷/题库 PDF（无内嵌文本层，每页包含一张高分辨率 `/DCTDecode` JPEG），
+//! 直接提取原始 JPEG 流供 OCR 识别，无需完整 PDF 光栅化渲染。
+
+use thiserror::Error;
+
+/// 提取到的单页扫描图像。
+#[derive(Debug, Clone)]
+pub struct PdfPageImage {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Debug, Error)]
+pub enum PdfError {
+    #[error("不是有效的 PDF 文件")]
+    InvalidPdf,
+    #[error("未在 PDF 中检测到扫描页面图像（可能为纯矢量/加密 PDF）")]
+    NoScanImages,
+}
+
+const MIN_PAGE_IMAGE_SIDE: u32 = 400;
+
+/// 从 PDF 字节中按顺序提取所有高分辨率（宽高均 >= 400 px）`/DCTDecode` JPEG 图像。
+pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
+    if !bytes.starts_with(b"%PDF-") && !bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
+        return Err(PdfError::InvalidPdf);
+    }
+
+    let mut pages = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(stream_rel) = find_bytes(&bytes[pos..], b"stream") {
+        let stream_kw = pos + stream_rel;
+        let dict_start = find_dict_start(bytes, stream_kw);
+        let after_kw = stream_kw + b"stream".len();
+        let data_start = if bytes.get(after_kw..after_kw + 2) == Some(b"\r\n") {
+            after_kw + 2
+        } else if bytes.get(after_kw) == Some(&b'\n') || bytes.get(after_kw) == Some(&b'\r') {
+            after_kw + 1
+        } else {
+            pos = after_kw;
+            continue;
+        };
+
+        let Some(end_rel) = find_bytes(&bytes[data_start..], b"endstream") else {
+            break;
+        };
+        let mut data_end = data_start + end_rel;
+        pos = data_end + b"endstream".len();
+
+        let Some(d_start) = dict_start else {
+            continue;
+        };
+        let dict = &bytes[d_start..stream_kw];
+        if !is_jpeg_image_dict(dict) {
+            continue;
+        }
+        let width = parse_pdf_uint(dict, b"/Width").unwrap_or(0);
+        let height = parse_pdf_uint(dict, b"/Height").unwrap_or(0);
+        if width < MIN_PAGE_IMAGE_SIDE || height < MIN_PAGE_IMAGE_SIDE {
+            continue;
+        }
+
+        // 剥离 `endstream` 前的换行符，或按 JPEG EOI (`FF D9`) / SOI (`FF D8`) 校验
+        while data_end > data_start && matches!(bytes[data_end - 1], b'\n' | b'\r') {
+            data_end -= 1;
+        }
+        let slice = &bytes[data_start..data_end];
+        if slice.len() >= 4 && slice[0] == 0xFF && slice[1] == 0xD8 {
+            pages.push(PdfPageImage {
+                width,
+                height,
+                jpeg: slice.to_vec(),
+            });
+        }
+    }
+
+    if pages.is_empty() {
+        return Err(PdfError::NoScanImages);
+    }
+    Ok(pages)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_dict_start(bytes: &[u8], stream_kw: usize) -> Option<usize> {
+    let search_lo = stream_kw.saturating_sub(1024);
+    let window = &bytes[search_lo..stream_kw];
+    let rel = window.windows(2).rposition(|w| w == b"<<")?;
+    Some(search_lo + rel)
+}
+
+fn is_jpeg_image_dict(dict: &[u8]) -> bool {
+    find_bytes(dict, b"/Image").is_some() && find_bytes(dict, b"/DCTDecode").is_some()
+}
+
+fn parse_pdf_uint(dict: &[u8], key: &[u8]) -> Option<u32> {
+    let pos = find_bytes(dict, key)?;
+    let rest = &dict[pos + key.len()..];
+    let mut idx = 0usize;
+    while idx < rest.len() && rest[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    let start = idx;
+    while idx < rest.len() && rest[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == start {
+        return None;
+    }
+    std::str::from_utf8(&rest[start..idx]).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_large_jpeg_and_skips_small_logo() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /XObject /Subtype /Image /Width 221 /Height 75 /Filter /DCTDecode >>\nstream\n",
+        );
+        pdf.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /XObject /Subtype /Image /Width 2116 /Height 3504 /Filter [ /DCTDecode ] >>\nstream\n",
+        );
+        pdf.extend_from_slice(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let pages = extract_pdf_jpegs(&pdf).expect("extract");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].width, 2116);
+        assert_eq!(pages[0].height, 3504);
+        assert_eq!(pages[0].jpeg, vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+    }
+}

@@ -17,6 +17,7 @@ mod cli;
 mod download;
 mod exercise_sync;
 mod gui;
+mod ocr;
 mod paths;
 mod tianjin_merge;
 mod tts;
@@ -120,6 +121,17 @@ fn main() -> anyhow::Result<()> {
         Some("--chapters") => {
             let f = args.get(1).expect("用法: limelisten --chapters <音频>");
             cli::cmd_chapters(f)
+        }
+        Some("--ocr-pdf") => {
+            let f = args
+                .get(1)
+                .expect("用法: limelisten --ocr-pdf <PDF> [页码范围]");
+            let range = args.get(2).map(|s| s.as_str());
+            let bytes = std::fs::read(f)?;
+            let text = ocr::extract_pdf_text_with_ocr(&bytes, range, |m| eprintln!("[ocr] {m}"))
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!("{text}");
+            Ok(())
         }
         Some("--benchmark") | Some("--bench") => {
             let sample = args.get(1).map(|s| s.as_str());

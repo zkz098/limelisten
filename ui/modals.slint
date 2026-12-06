@@ -172,6 +172,9 @@ export component ExerciseModal inherits Rectangle {
     in property <bool> import-loading: false;
     in-out property <bool> listening-only: true;
     in-out property <int> import-mode: 0;
+    in-out property <string> pdf-page-range: "";
+    in property <[string]> ocr-papers: [];
+    in-out property <int> ocr-paper-idx: 0;
 
     in property <bool> edit-is-editing: false;
     in-out property <string> edit-mat-ordinal-text: "1";
@@ -189,6 +192,7 @@ export component ExerciseModal inherits Rectangle {
     callback close();
     callback submit-import(string);
     callback pick-file();
+    callback select-ocr-paper(int);
     callback save-question(bool);
 
     x: 0px; y: 0px; width: 100%; height: 100%;
@@ -266,9 +270,27 @@ export component ExerciseModal inherits Rectangle {
                         spacing: 10px; alignment: start;
                         RiButton {
                             icon: Ri.file-sub;
-                            text: root.import-loading ? "正在读取 Word 文档…" : "从 Word (.docx) 导入";
+                            text: root.import-loading ? "正在识别文档…" : "从 Word / PDF 导入";
                             enabled: !root.import-loading;
                             clicked => { root.pick-file(); }
+                        }
+                        Rectangle {
+                            width: 145px; height: 32px; border-radius: 6px;
+                            background: Theme.bg-subtle; border-width: 1px; border-color: Theme.border-normal;
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px;
+                                TextInput {
+                                    text <=> root.pdf-page-range;
+                                    font-size: 11px; color: Theme.text-title;
+                                    vertical-alignment: center;
+                                    enabled: !root.import-loading;
+                                }
+                            }
+                            if root.pdf-page-range == "" : Text {
+                                x: 8px; text: "PDF页码(如1-2,空=全)";
+                                font-size: 11px; color: Theme.text-muted;
+                                vertical-alignment: center; height: 100%;
+                            }
                         }
                         RiButton {
                             icon: root.listening-only ? Ri.check : "";
@@ -276,6 +298,24 @@ export component ExerciseModal inherits Rectangle {
                             primary: root.listening-only;
                             enabled: !root.import-loading;
                             clicked => { root.listening-only = !root.listening-only; }
+                        }
+                    }
+                    if root.ocr-papers.length > 1 : HorizontalLayout {
+                        spacing: 6px; alignment: start;
+                        Text { text: "选择试卷"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
+                        for name[idx] in root.ocr-papers : Rectangle {
+                            height: 24px; border-radius: 6px;
+                            background: root.ocr-paper-idx == idx ? Theme.primary-soft : Theme.bg-subtle;
+                            border-width: 1px;
+                            border-color: root.ocr-paper-idx == idx ? Theme.primary : Theme.border-normal;
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px;
+                                Text {
+                                    text: name; font-size: 11px; vertical-alignment: center;
+                                    color: root.ocr-paper-idx == idx ? Theme.primary-text : Theme.text-secondary;
+                                }
+                            }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.select-ocr-paper(idx); } }
                         }
                     }
                     HorizontalLayout {

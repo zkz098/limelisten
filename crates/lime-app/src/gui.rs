@@ -130,6 +130,7 @@ struct GuiState {
     progress_saver: Option<ProgressSaver>,
     /// whisper-cli 可用性检查缓存（路径 + mtime + 结果），避免下载进度回调反复起子进程
     whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
+    ocr_papers: Vec<(String, String)>,
 }
 
 impl Default for GuiState {
@@ -162,6 +163,7 @@ impl Default for GuiState {
             active_question_num: None,
             progress_saver: None,
             whisper_check: None,
+            ocr_papers: Vec::new(),
         }
     }
 }
@@ -1906,7 +1908,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         ui.on_pick_exercise_file(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let Some(path) = rfd::FileDialog::new()
-                .add_filter("Word 文档", &["docx"])
+                .add_filter("试题文档 (*.docx, *.pdf)", &["docx", "pdf"])
                 .pick_file()
             else {
                 return;
@@ -1914,39 +1916,34 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
             let file_name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or("Word 文档")
+                .unwrap_or("试题文档")
                 .to_string();
             let listening_only = ui.get_exercise_listening_only();
-
+            let page_range = ui.get_exercise_pdf_page_range().to_string();
             ui.set_exercise_import_error("".into());
             ui.set_exercise_import_notice("".into());
             ui.set_exercise_import_loading(true);
-
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let result = (|| -> Result<ExerciseFileExtract, String> {
-                    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-                    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                    if meta.len() > MAX_FILE_BYTES {
-                        return Err("文件过大（超过 64 MB）".into());
-                    }
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    let text =
-                        lime_core::docx::extract_docx_text(&bytes).map_err(|e| e.to_string())?;
-                    if !listening_only {
-                        return Ok(ExerciseFileExtract { text, notice: None });
-                    }
-                    let section = lime_core::exercise_section::extract_listening_section(&text);
-                    let notice = (!section.found).then(|| {
-                        "未识别到听力部分标题，已导入全文，请手动检查是否包含阅读题".to_string()
-                    });
-                    Ok(ExerciseFileExtract {
-                        text: section.text,
-                        notice,
+                let result =
+                    crate::ocr::extract_exercise_file(&path, &page_range, listening_only, |msg| {
+                        let _ = tx.send(Msg::Status(msg.to_string()));
                     })
-                })();
+                    .map(|(text, notice)| ExerciseFileExtract { text, notice });
                 let _ = tx.send(Msg::ExerciseFileLoaded { file_name, result });
             });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_select_ocr_paper(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            if let Some((_, body)) = st.ocr_papers.get(idx as usize) {
+                ui.set_exercise_ocr_paper_idx(idx);
+                ui.set_exercise_import_text(body.clone().into());
+            }
         });
     }
 
@@ -2195,18 +2192,16 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                             ui.set_exercise_import_loading(false);
                             match result {
                                 Ok(extracted) => {
-                                    ui.set_exercise_import_text(extracted.text.into());
-                                    ui.set_exercise_import_error("".into());
-                                    let notice = extracted.notice.unwrap_or_default();
-                                    let status = if notice.is_empty() {
-                                        format!("已读取 {file_name}，请检查提取结果后导入")
-                                    } else {
-                                        format!(
-                                            "已读取 {file_name}，但未识别到听力分区，已导入全文"
-                                        )
-                                    };
-                                    ui.set_exercise_import_notice(notice.into());
-                                    ui.set_status(status.into());
+                                    let mut st = state.borrow_mut();
+                                    let audio_path = st.path.clone();
+                                    crate::ocr::apply_loaded_exercise_text(
+                                        &ui,
+                                        &mut st.ocr_papers,
+                                        audio_path.as_deref(),
+                                        &file_name,
+                                        extracted.text,
+                                        extracted.notice,
+                                    );
                                 }
                                 Err(e) => {
                                     ui.set_exercise_import_notice("".into());

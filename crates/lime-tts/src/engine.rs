@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
-fn ensure_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
+pub fn ensure_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
     let res = ORT_ENV.get_or_init(|| {
         if !dylib_path.is_file() {
             return Err(format!(

@@ -152,7 +152,11 @@ fn apply_gaokao_grouping(
             && groups[0].1.first().is_some_and(|q| q.num == 1)
             && groups[0].1.last().is_some_and(|q| q.num == 5);
         if looks_like_sec1
-            && (known_material_count > groups.len() || groups[0].0.contains("第一节"))
+            && (known_material_count == 0
+                || known_material_count > groups.len()
+                || groups[0].0.contains("第一节")
+                || groups[0].0.contains("五段对话")
+                || groups[0].0.contains("5段对话"))
         {
             return expand_first_group(groups);
         }

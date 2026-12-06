@@ -20,6 +20,9 @@ lime-store = { path = "../lime-store" }
 lime-tts = { path = "../lime-tts" }
 zip.workspace = true
 zstd.workspace = true
+ort.workspace = true
+ndarray.workspace = true
+image.workspace = true
 slint.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true

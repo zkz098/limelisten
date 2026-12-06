@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+pub use engine::ensure_ort_env;
 pub use limeword::{LimeWordMeta, LimeWordPack};
 pub use vocab::KOKORO_SAMPLE_RATE;
 pub use voices::{VoiceMeta, DEFAULT_VOICE_ID, PRESET_VOICES};

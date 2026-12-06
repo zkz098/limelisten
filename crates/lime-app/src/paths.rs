@@ -397,6 +397,30 @@ pub const ORT_DYLIB_NAME: &str = "libonnxruntime.so";
 
 pub const KOKORO_MODEL_FILENAME: &str = "kokoro-v1.0.int8.onnx";
 pub const KOKORO_VOICES_FILENAME: &str = "voices-v1.0.bin";
+pub const OCR_DET_FILENAME: &str = "ch_PP-OCRv4_det_infer.onnx";
+pub const OCR_REC_FILENAME: &str = "ch_PP-OCRv4_rec_infer.onnx";
+
+pub fn ocr_models_dir() -> PathBuf {
+    let d = product_root().join("models").join("ocr");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn find_ocr_det_model() -> Option<PathBuf> {
+    let rel = format!("models/ocr/{OCR_DET_FILENAME}");
+    candidates(&rel).into_iter().find(|c| c.is_file())
+}
+
+pub fn find_ocr_rec_model() -> Option<PathBuf> {
+    let rel = format!("models/ocr/{OCR_REC_FILENAME}");
+    candidates(&rel).into_iter().find(|c| c.is_file())
+}
+
+pub const RAPIDOCR_WHL_URLS: &[&str] = &[
+    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/ba/12/1e5497183bdbe782dbb91bad1d0d2297dba4d2831b2652657f7517bfc6df/rapidocr_onnxruntime-1.4.4-py3-none-any.whl",
+    "https://files.pythonhosted.org/packages/ba/12/1e5497183bdbe782dbb91bad1d0d2297dba4d2831b2652657f7517bfc6df/rapidocr_onnxruntime-1.4.4-py3-none-any.whl",
+];
+pub const RAPIDOCR_WHL_BYTES: u64 = 15_500_000;
 
 pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
     let rel = format!("tools/tts/{ORT_DYLIB_NAME}");

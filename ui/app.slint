@@ -123,6 +123,9 @@ export component MainWindow inherits Window {
     in-out property <bool> exercise-import-loading: false;
     in-out property <bool> exercise-listening-only: true;
     in-out property <int> exercise-import-mode: 0;
+    in-out property <string> exercise-pdf-page-range: "";
+    in-out property <[string]> exercise-ocr-papers: [];
+    in-out property <int> exercise-ocr-paper-idx: 0;
 
     in-out property <bool> edit-q-is-editing: false;
     in-out property <int> edit-q-original-num: 0;
@@ -189,6 +192,7 @@ export component MainWindow inherits Window {
     callback close-exercise-modal();
     callback submit-exercise-import(string);
     callback pick-exercise-file();
+    callback select-ocr-paper(int);
     callback select-question-option(int, string);
     callback toggle-exercise-submitted();
     callback reset-exercise-exam();
@@ -1081,6 +1085,9 @@ export component MainWindow inherits Window {
         import-loading: root.exercise-import-loading;
         listening-only <=> root.exercise-listening-only;
         import-mode <=> root.exercise-import-mode;
+        pdf-page-range <=> root.exercise-pdf-page-range;
+        ocr-papers: root.exercise-ocr-papers;
+        ocr-paper-idx <=> root.exercise-ocr-paper-idx;
         edit-is-editing: root.edit-q-is-editing;
         edit-mat-ordinal-text <=> root.edit-q-mat-ordinal-text;
         edit-mat-title-text <=> root.edit-q-mat-title-text;
@@ -1096,6 +1103,7 @@ export component MainWindow inherits Window {
         close => { root.close-exercise-modal(); }
         submit-import(t) => { root.submit-exercise-import(t); }
         pick-file => { root.pick-exercise-file(); }
+        select-ocr-paper(idx) => { root.select-ocr-paper(idx); }
         save-question(cont) => { root.save-exercise-question(cont); }
     }
 }

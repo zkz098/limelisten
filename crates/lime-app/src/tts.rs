@@ -478,7 +478,7 @@ fn download_all_tts_assets(ui_weak: &slint::Weak<MainWindow>) -> Result<(), Stri
     Ok(())
 }
 
-fn download_with_mirrors(
+pub(crate) fn download_with_mirrors(
     ui_weak: &slint::Weak<MainWindow>,
     label: &str,
     urls: &[&str],
@@ -525,7 +525,7 @@ fn download_with_mirrors(
     Err(last_err)
 }
 
-fn download_and_extract_ort(ui_weak: &slint::Weak<MainWindow>) -> Result<(), String> {
+pub(crate) fn download_and_extract_ort(ui_weak: &slint::Weak<MainWindow>) -> Result<(), String> {
     let dir = paths::tts_tools_dir();
     let archive_path = dir.join("ort.whl");
     download_with_mirrors(
@@ -542,7 +542,7 @@ fn download_and_extract_ort(ui_weak: &slint::Weak<MainWindow>) -> Result<(), Str
     res
 }
 
-fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(archive).map_err(|e| format!("打开压缩包失败: {e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 whl 失败: {e}"))?;
     let mut found_main = false;
