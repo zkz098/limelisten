@@ -77,7 +77,7 @@ jobs:
           $ver = $tag.TrimStart('v')
           $zipName = $env:ZIP_PATH
           $primaryUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/$zipName"
-          $mirrorUrl = "https://gh-proxy.com/$primaryUrl"
+          $mirrorUrl = "https://v6.gh-proxy.org/$primaryUrl"
 
           $assets = @{
             "windows-x86_64" = @{

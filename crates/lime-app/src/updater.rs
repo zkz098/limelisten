@@ -25,6 +25,8 @@ const MANIFEST_URLS: &[&str] = &[
 const ALLOWED_URL_PREFIXES: &[&str] = &[
     "https://github.com/zkz098/limelisten/releases/",
     "https://v6.gh-proxy.org/https://github.com/zkz098/limelisten/releases/",
+    // 兼容历史 release（如 v0.2.2）已签名的 gh-proxy.com 镜像 URL
+    "https://gh-proxy.com/https://github.com/zkz098/limelisten/releases/",
 ];
 
 const EXPECTED_KIND: &str = "portable";
@@ -294,6 +296,12 @@ mod tests {
             evaluator
                 .url_policy
                 .validate("https://v6.gh-proxy.org/https://github.com/zkz098/limelisten/releases/download/v0.1.5/a.zip")
+                .is_ok()
+        );
+        assert!(
+            evaluator
+                .url_policy
+                .validate("https://gh-proxy.com/https://github.com/zkz098/limelisten/releases/download/v0.2.2/a.zip")
                 .is_ok()
         );
         assert!(evaluator
