@@ -102,6 +102,23 @@ impl TtsService {
         self.engine = None;
     }
 
+    fn ensure_engine(&mut self, missing_msg: &str) -> Result<&mut KokoroEngine> {
+        let (Some(dylib), Some(model), Some(voices)) = (
+            self.config.dylib_path.as_ref(),
+            self.config.model_path.as_ref(),
+            self.config.voices_path.as_ref(),
+        ) else {
+            return Err(Error::Tts(missing_msg.into()));
+        };
+
+        if self.engine.is_none() {
+            let eng = KokoroEngine::load(dylib, model, voices, self.config.threads)?;
+            self.engine = Some(eng);
+        }
+
+        Ok(self.engine.as_mut().expect("engine initialized"))
+    }
+
     /// 合成或查表获取单词 PCM：
     /// 1. 内存 LRU 缓存
     /// 2. `.limeword` 预推理词库（零推理延迟）
@@ -130,21 +147,36 @@ impl TtsService {
             }
         }
 
-        let (Some(dylib), Some(model), Some(voices)) = (
-            self.config.dylib_path.as_ref(),
-            self.config.model_path.as_ref(),
-            self.config.voices_path.as_ref(),
-        ) else {
-            return Err(Error::Tts("离线词库未收录该词，请下载本地推理引擎".into()));
-        };
+        let voice = self.config.voice_id.clone();
+        let speed = self.config.speed;
+        let eng = self.ensure_engine("离线词库未收录该词，请下载本地推理引擎")?;
+        let pcm = Arc::new(eng.synthesize(&key_text, &voice, speed)?);
+        self.cache.insert(key, pcm.clone());
+        Ok((pcm, KOKORO_SAMPLE_RATE))
+    }
 
-        if self.engine.is_none() {
-            let eng = KokoroEngine::load(dylib, model, voices, self.config.threads)?;
-            self.engine = Some(eng);
+    /// 合成完整英文句子 PCM（保留标点与大小写，直走 Kokoro-82M 推理与内存缓存）。
+    pub fn speak_sentence_samples(&mut self, raw_sentence: &str) -> Result<(Arc<Vec<f32>>, u32)> {
+        let normalized: String = raw_sentence
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !g2p::is_speakable_text(&normalized) {
+            return Err(Error::Tts("句子中不包含可朗读的英文内容".into()));
+        }
+        let key = CacheKey {
+            text: format!("__sent__:{normalized}"),
+            voice: self.config.voice_id.clone(),
+            speed_milli: (self.config.speed * 1000.0).round() as u32,
+        };
+        if let Some(hit) = self.cache.get(&key) {
+            return Ok((hit, KOKORO_SAMPLE_RATE));
         }
 
-        let eng = self.engine.as_mut().expect("engine initialized");
-        let pcm = Arc::new(eng.synthesize(&key_text, &self.config.voice_id, self.config.speed)?);
+        let voice = self.config.voice_id.clone();
+        let speed = self.config.speed;
+        let eng = self.ensure_engine("长段文本带读需要下载 Kokoro-82M 本地推理引擎")?;
+        let pcm = Arc::new(eng.synthesize(&normalized, &voice, speed)?);
         self.cache.insert(key, pcm.clone());
         Ok((pcm, KOKORO_SAMPLE_RATE))
     }

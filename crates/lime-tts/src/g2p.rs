@@ -38,6 +38,174 @@ pub fn is_speakable_word(raw: &str) -> bool {
     !norm.is_empty() && norm.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// 判断文本片段是否包含可朗读的英文或数字内容。
+pub fn is_speakable_text(raw: &str) -> bool {
+    raw.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+/// 将长段英文文本按句末标点切分为适合 Kokoro 单次合成的句子列表。
+///
+/// - 自动折叠段内硬换行并保留段落边界；
+/// - 跳过小数点与常见英文缩写（如 `Mr.`、`Dr.`、`e.g.`、`U.S.`）；
+/// - 超长句按逗号/冒号/空格拆分为不超过 `max_chars` 的意群，避免触发 510 音素上限。
+pub fn split_text_into_sentences(raw: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(40);
+    let mut sentences = Vec::new();
+    let mut paragraph = String::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph, limit, &mut sentences);
+            continue;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(trimmed);
+    }
+    flush_paragraph(&mut paragraph, limit, &mut sentences);
+    sentences
+}
+
+fn flush_paragraph(paragraph: &mut String, max_chars: usize, out: &mut Vec<String>) {
+    if paragraph.is_empty() {
+        return;
+    }
+    let normalized: String = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    paragraph.clear();
+
+    for raw_sent in split_paragraph_by_punct(&normalized) {
+        if !is_speakable_text(&raw_sent) {
+            continue;
+        }
+        split_long_chunk(&raw_sent, max_chars, out);
+    }
+}
+
+fn split_paragraph_by_punct(text: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let is_end_punct = matches!(ch, '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；');
+        if !is_end_punct {
+            i += 1;
+            continue;
+        }
+        if ch == '.' && is_non_terminal_period(text, &chars, i) {
+            i += 1;
+            continue;
+        }
+        let mut end = byte_idx + ch.len_utf8();
+        let mut j = i + 1;
+        while j < chars.len() && matches!(chars[j].1, '"' | '\'' | '”' | '’' | ')' | ']') {
+            end = chars[j].0 + chars[j].1.len_utf8();
+            j += 1;
+        }
+        let slice = text[start..end].trim();
+        if !slice.is_empty() {
+            out.push(slice.to_string());
+        }
+        start = end;
+        i = j;
+    }
+
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_non_terminal_period(text: &str, chars: &[(usize, char)], idx: usize) -> bool {
+    let prev = idx.checked_sub(1).and_then(|k| chars.get(k)).map(|p| p.1);
+    let next = chars.get(idx + 1).map(|p| p.1);
+
+    // 小数点（如 3.5）或省略号（...）
+    if matches!((prev, next), (Some(p), Some(n)) if p.is_ascii_digit() && n.is_ascii_digit()) {
+        return true;
+    }
+    if next == Some('.') {
+        return true;
+    }
+    // 缩写内部点号：如 e.g. / U.S. / A.M.（前后有字母且紧邻点号）
+    if matches!(next, Some(c) if c.is_ascii_lowercase()) {
+        return true;
+    }
+    let next2 = chars.get(idx + 2).map(|p| p.1);
+    if matches!((prev, next, next2), (Some(p), Some(n), Some('.')) if p.is_ascii_alphabetic() && n.is_ascii_alphabetic())
+    {
+        return true;
+    }
+
+    let byte_idx = chars[idx].0;
+    let prefix = &text[..byte_idx];
+    let token = prefix
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "prof"
+            | "sr"
+            | "jr"
+            | "st"
+            | "vs"
+            | "etc"
+            | "e.g"
+            | "i.e"
+            | "u.s"
+            | "u.k"
+    )
+}
+
+fn split_long_chunk(sentence: &str, max_chars: usize, out: &mut Vec<String>) {
+    let mut rest = sentence.trim();
+    while rest.chars().count() > max_chars {
+        let split_at = find_clause_split_byte(rest, max_chars);
+        let head = rest[..split_at].trim();
+        if is_speakable_text(head) {
+            out.push(head.to_string());
+        }
+        rest = rest[split_at..].trim();
+    }
+    if is_speakable_text(rest) {
+        out.push(rest.to_string());
+    }
+}
+
+fn find_clause_split_byte(text: &str, max_chars: usize) -> usize {
+    let mut limit_byte = text.len();
+    for (count, (idx, _)) in text.char_indices().enumerate() {
+        if count >= max_chars {
+            limit_byte = idx;
+            break;
+        }
+    }
+    let window = &text[..limit_byte];
+    let min_byte = limit_byte / 3;
+    if let Some(pos) = window.rfind([',', ';', ':', '—']) {
+        if pos >= min_byte {
+            return pos + window[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    if let Some(pos) = window.rfind(' ') {
+        if pos >= min_byte {
+            return pos;
+        }
+    }
+    limit_byte
+}
+
 /// 将任意英文单词或短句转为 Kokoro Misaki IPA 音素字符串。
 pub fn text_to_ipa(text: &str) -> String {
     let mut out = String::new();
@@ -275,5 +443,30 @@ mod tests {
     fn fallback_handles_unknown_word() {
         let ipa = word_to_ipa("limelisten");
         assert!(!ipa.is_empty());
+    }
+
+    #[test]
+    fn splits_paragraph_with_abbreviations_and_decimals() {
+        let text =
+            "Mr. Smith bought 3.5 kg of apples. How are you today? Great! Look at U.S. news.";
+        let sents = split_text_into_sentences(text, 220);
+        assert_eq!(
+            sents,
+            vec![
+                "Mr. Smith bought 3.5 kg of apples.",
+                "How are you today?",
+                "Great!",
+                "Look at U.S. news.",
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_overlong_sentence_at_clause_boundary() {
+        let text = "When you walk into a new classroom on the first day of senior high school, \
+                    you might feel nervous about meeting new teachers, making friends, and adapting to a faster pace.";
+        let sents = split_text_into_sentences(text, 90);
+        assert!(sents.len() >= 2);
+        assert!(sents.iter().all(|s| s.chars().count() <= 90));
     }
 }

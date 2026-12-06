@@ -16,6 +16,7 @@ pub struct WordReadConfig {
     pub smart_multiplier: f32,
     pub fixed_pause_ms: u64,
     pub loop_list: bool,
+    pub sentence_mode: bool,
 }
 
 pub enum TtsCmd {
@@ -39,19 +40,21 @@ pub enum TtsCmd {
 }
 
 /// 根据朗读音频时长计算停顿时间（毫秒）。
-/// 智能停顿：`clamp(audio_ms * multiplier + 400ms, 600ms, 6000ms)`。
-pub fn compute_pause_ms(
+/// 智能停顿：`clamp(audio_ms * multiplier + 400ms, 600ms, max_ms)`。
+pub fn compute_pause_ms_for_mode(
     audio_ms: u64,
     smart_pause: bool,
     smart_multiplier: f32,
     fixed_pause_ms: u64,
+    sentence_mode: bool,
 ) -> u64 {
+    let max_ms = if sentence_mode { 20_000 } else { 6_000 };
     if !smart_pause {
-        return fixed_pause_ms.clamp(200, 10_000);
+        return fixed_pause_ms.clamp(200, max_ms);
     }
     let mult = smart_multiplier.clamp(0.5, 4.0) as f64;
     let raw = (audio_ms as f64 * mult + 400.0).round() as u64;
-    raw.clamp(600, 6000)
+    raw.clamp(600, max_ms)
 }
 
 struct ReadSession {
@@ -77,8 +80,19 @@ impl ReadSession {
                 smart_multiplier: 1.5,
                 fixed_pause_ms: 1500,
                 loop_list: false,
+                sentence_mode: false,
             },
         }
+    }
+}
+
+fn preview_item(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -280,6 +294,50 @@ fn apply_cmd(
     }
 }
 
+struct SynthClip<'a> {
+    samples: &'a [f32],
+    rate: u32,
+    audio_ms: u64,
+}
+
+fn play_item_repeats(
+    rx: &Receiver<TtsCmd>,
+    player: &Option<Arc<OneShotPlayer>>,
+    clip: SynthClip<'_>,
+    repeats: u8,
+    preview: &str,
+    ui_weak: &slint::Weak<MainWindow>,
+) -> Option<TtsCmd> {
+    for rep in 0..repeats {
+        if repeats > 1 {
+            push_wr_status(
+                ui_weak,
+                format!(
+                    "正在朗读 ({}/{}): {} ({:.2}s)",
+                    rep + 1,
+                    repeats,
+                    preview,
+                    clip.audio_ms as f64 / 1000.0
+                ),
+            );
+        }
+        if let Some(p) = player.as_ref() {
+            p.play_mono(clip.samples, clip.rate);
+        }
+        if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(clip.audio_ms)) {
+            stop_player(player);
+            return Some(cmd);
+        }
+        if rep + 1 < repeats {
+            let gap_ms = (clip.audio_ms / 2 + 250).clamp(300, 700);
+            if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(gap_ms)) {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
 fn step_read_session(
     rx: &Receiver<TtsCmd>,
     session: &mut ReadSession,
@@ -300,6 +358,7 @@ fn step_read_session(
 
     let word = session.words[session.idx].clone();
     let cfg = session.config.clone();
+    let preview = preview_item(&word, 36);
     if !ensure_service_and_player(service, player, &cfg.voice_id, cfg.speed, ui_weak) {
         session.active = false;
         push_wr_state(
@@ -312,10 +371,16 @@ fn step_read_session(
         return None;
     }
 
-    let (samples, rate) = match service.as_mut().unwrap().speak_samples(&word) {
+    let svc = service.as_mut().unwrap();
+    let synth_res = if cfg.sentence_mode {
+        svc.speak_sentence_samples(&word)
+    } else {
+        svc.speak_samples(&word)
+    };
+    let (samples, rate) = match synth_res {
         Ok(res) => res,
         Err(e) => {
-            push_wr_status(ui_weak, format!("跳过 `{word}`: {e}"));
+            push_wr_status(ui_weak, format!("跳过 `{preview}`: {e}"));
             session.idx += 1;
             return wait_or_cmd(rx, Duration::from_millis(250));
         }
@@ -330,53 +395,39 @@ fn step_read_session(
         session.idx as i32,
         true,
         false,
-        format!("正在朗读: {word} ({:.2}s)", audio_ms as f64 / 1000.0),
+        format!("正在朗读: {preview} ({:.2}s)", audio_ms as f64 / 1000.0),
     );
 
-    for rep in 0..repeats {
-        if repeats > 1 {
-            push_wr_status(
-                ui_weak,
-                format!(
-                    "正在朗读 ({}/{}): {} ({:.2}s)",
-                    rep + 1,
-                    repeats,
-                    word,
-                    audio_ms as f64 / 1000.0
-                ),
-            );
-        }
-        if let Some(p) = player.as_ref() {
-            p.play_mono(&samples, rate);
-        }
-        if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(audio_ms)) {
-            if let Some(p) = player.as_ref() {
-                p.stop();
-            }
-            return Some(cmd);
-        }
-        if rep + 1 < repeats {
-            let gap_ms = (audio_ms / 2 + 250).clamp(300, 700);
-            if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(gap_ms)) {
-                return Some(cmd);
-            }
-        }
+    if let Some(cmd) = play_item_repeats(
+        rx,
+        player,
+        SynthClip {
+            samples: &samples,
+            rate,
+            audio_ms,
+        },
+        repeats,
+        &preview,
+        ui_weak,
+    ) {
+        return Some(cmd);
     }
 
-    let pause_ms = compute_pause_ms(
+    let pause_ms = compute_pause_ms_for_mode(
         audio_ms,
         cfg.smart_pause,
         cfg.smart_multiplier,
         cfg.fixed_pause_ms,
+        cfg.sentence_mode,
     );
     let pause_msg = if cfg.smart_pause {
         format!(
-            "已读: {word} ({:.2}s) · 智能停顿 {:.1}s",
+            "已读: {preview} ({:.2}s) · 智能停顿 {:.1}s",
             audio_ms as f64 / 1000.0,
             pause_ms as f64 / 1000.0
         )
     } else {
-        format!("已读: {word} · 停顿 {:.1}s", pause_ms as f64 / 1000.0)
+        format!("已读: {preview} · 停顿 {:.1}s", pause_ms as f64 / 1000.0)
     };
     push_wr_status(ui_weak, pause_msg);
 
@@ -439,7 +490,22 @@ pub fn worker_loop(rx: Receiver<TtsCmd>, ui_weak: slint::Weak<MainWindow>) {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_pause_ms;
+    use super::compute_pause_ms_for_mode;
+
+    fn compute_pause_ms(
+        audio_ms: u64,
+        smart_pause: bool,
+        smart_multiplier: f32,
+        fixed_pause_ms: u64,
+    ) -> u64 {
+        compute_pause_ms_for_mode(
+            audio_ms,
+            smart_pause,
+            smart_multiplier,
+            fixed_pause_ms,
+            false,
+        )
+    }
 
     #[test]
     fn smart_pause_scales_with_audio_duration() {
@@ -460,5 +526,17 @@ mod tests {
     fn fixed_pause_ignores_audio_duration() {
         assert_eq!(compute_pause_ms(300, false, 2.0, 1800), 1800);
         assert_eq!(compute_pause_ms(2000, false, 2.0, 1800), 1800);
+    }
+
+    #[test]
+    fn sentence_mode_allows_longer_smart_pause() {
+        assert_eq!(
+            compute_pause_ms_for_mode(8000, true, 1.5, 1500, true),
+            12_400
+        );
+        assert_eq!(
+            compute_pause_ms_for_mode(15_000, true, 2.0, 1500, true),
+            20_000
+        );
     }
 }

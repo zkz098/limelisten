@@ -93,6 +93,7 @@ export component MainWindow inherits Window {
     in-out property <int> wr-fixed-pause-ms: 1500;
     in-out property <bool> wr-loop-list: false;
     in-out property <bool> wr-hide-words: false;
+    in-out property <bool> wr-sentence-mode: false;
     in-out property <string> wr-preset-id: "";
     in-out property <int> wr-preset-group: 0;
     in-out property <int> wr-preset-total-groups: 0;
@@ -185,6 +186,7 @@ export component MainWindow inherits Window {
     callback wr-step-smart-multiplier(float);
     callback wr-step-fixed-pause(int);
     callback wr-toggle-loop-list();
+    callback wr-toggle-sentence-mode();
 
     callback switch-main-tab(int);
     callback open-exercise-modal();
@@ -870,6 +872,7 @@ export component MainWindow inherits Window {
                                 fixed-pause-ms: root.wr-fixed-pause-ms;
                                 loop-list: root.wr-loop-list;
                                 hide-words <=> root.wr-hide-words;
+                                sentence-mode: root.wr-sentence-mode;
                                 parse-input => { root.wr-parse-input(); }
                                 import-file => { root.wr-import-file(); }
                                 extract-from-subtitles => { root.wr-extract-from-subtitles(); }
@@ -890,6 +893,7 @@ export component MainWindow inherits Window {
                                 step-smart-multiplier(d) => { root.wr-step-smart-multiplier(d); }
                                 step-fixed-pause(d) => { root.wr-step-fixed-pause(d); }
                                 toggle-loop-list => { root.wr-toggle-loop-list(); }
+                                toggle-sentence-mode => { root.wr-toggle-sentence-mode(); }
                             }
 
                             // 下一句预览条

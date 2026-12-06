@@ -18,6 +18,9 @@
 # 用户素材（有版权）；如需入库可去掉这行
 /samples/
 
+# 本地外研版教材词表（仅限个人学习，不随仓库分发）
+/wordlists/fltrp_high_school/
+
 # 音频与日志
 *.wav
 *.mp3

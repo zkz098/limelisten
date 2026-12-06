@@ -24,6 +24,7 @@ export component WordReadView inherits Rectangle {
     in property <int> fixed-pause-ms: 1500;
     in property <bool> loop-list: false;
     in-out property <bool> hide-words: false;
+    in property <bool> sentence-mode: false;
 
     callback parse-input();
     callback import-file();
@@ -45,6 +46,7 @@ export component WordReadView inherits Rectangle {
     callback step-smart-multiplier(float);
     callback step-fixed-pause(int);
     callback toggle-loop-list();
+    callback toggle-sentence-mode();
 
     background: Theme.bg-card;
     border-radius: 12px;
@@ -67,7 +69,7 @@ export component WordReadView inherits Rectangle {
                 icon-color: Theme.primary;
             }
             Text {
-                text: "单词带读";
+                text: root.sentence-mode ? "长句带读" : "单词带读";
                 font-size: 15px;
                 font-weight: 700;
                 color: Theme.text-title;
@@ -82,7 +84,7 @@ export component WordReadView inherits Rectangle {
                     padding-right: 8px;
                     alignment: center;
                     Text {
-                        text: "共 " + root.entries.length + " 词";
+                        text: "共 " + root.entries.length + (root.sentence-mode ? " 句" : " 词");
                         font-size: 11px;
                         font-weight: 700;
                         color: Theme.primary-text;
@@ -92,6 +94,14 @@ export component WordReadView inherits Rectangle {
             }
 
             Rectangle { horizontal-stretch: 1; }
+
+            RiButton {
+                icon: Ri.captions;
+                text: root.sentence-mode ? "长句跟读" : "单词模式";
+                active: root.sentence-mode;
+                btn-height: 28px;
+                clicked => { root.toggle-sentence-mode(); }
+            }
 
             if root.tts-ready : RiButton {
                 icon: Ri.volume;
@@ -108,7 +118,7 @@ export component WordReadView inherits Rectangle {
             }
             RiButton {
                 icon: root.hide-words ? Ri.eye : Ri.eye-off;
-                text: root.hide-words ? "显示单词" : "盲听写";
+                text: root.hide-words ? (root.sentence-mode ? "显示句子" : "显示单词") : (root.sentence-mode ? "盲听模式" : "盲听写");
                 active: root.hide-words;
                 btn-height: 28px;
                 clicked => { root.hide-words = !root.hide-words; }
@@ -143,7 +153,7 @@ export component WordReadView inherits Rectangle {
                             spacing: 6px;
                             cross-axis-alignment: center;
                             Text {
-                                text: "输入单词表";
+                                text: root.sentence-mode ? "输入长段英文文本" : "输入单词表";
                                 font-size: 13px;
                                 font-weight: 700;
                                 color: Theme.text-title;
@@ -175,14 +185,16 @@ export component WordReadView inherits Rectangle {
                         }
 
                         Text {
-                            text: "每行一个单词或短语，也可用逗号分隔；支持附带音标与中文释义（如: abandon /əˈbændən/ 放弃）";
+                            text: root.sentence-mode
+                                ? "粘贴整段或整篇英文，自动按句切分并逐句合成跟读（需本地 Kokoro-82M 引擎）"
+                                : "每行一个单词或短语，也可用逗号分隔；支持附带音标与中文释义（如: abandon /əˈbændən/ 放弃）";
                             font-size: 11px;
                             color: Theme.text-muted;
                             wrap: word-wrap;
                         }
 
-                        // 内置 ECDICT 预制词表
-                        VerticalLayout {
+                        // 内置 ECDICT 预制词表（仅单词模式显示）
+                        if !root.sentence-mode : VerticalLayout {
                             spacing: 6px;
                             HorizontalLayout {
                                 spacing: 4px;
@@ -271,7 +283,7 @@ export component WordReadView inherits Rectangle {
                             spacing: 8px;
                             RiButton {
                                 icon: Ri.check;
-                                text: "解析并更新词表";
+                                text: root.sentence-mode ? "切分并更新句列" : "解析并更新词表";
                                 btn-height: 30px;
                                 clicked => { root.parse-input(); }
                             }
@@ -438,14 +450,16 @@ export component WordReadView inherits Rectangle {
                                 icon-color: Theme.text-muted;
                             }
                             Text {
-                                text: "词表队列为空";
+                                text: root.sentence-mode ? "句列队列为空" : "词表队列为空";
                                 font-size: 14px;
                                 font-weight: 600;
                                 color: Theme.text-secondary;
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "请在左侧输入或导入单词，点击「开始带读」或「解析并更新词表」";
+                                text: root.sentence-mode
+                                    ? "请在左侧粘贴或导入长段英文，点击「切分并更新句列」或「开始带读」"
+                                    : "请在左侧输入或导入单词，点击「开始带读」或「解析并更新词表」";
                                 font-size: 12px;
                                 color: Theme.text-muted;
                                 horizontal-alignment: center;
@@ -453,15 +467,16 @@ export component WordReadView inherits Rectangle {
                         }
                     }
 
-                    // 单词列表
+                    // 单词/句子列表
                     if root.entries.length > 0 : ListView {
                         vertical-stretch: 1;
                         for item in root.entries : Rectangle {
-                            height: 46px;
-                            Rectangle {
+                            height: row-box.height + 4px;
+                            row-box := Rectangle {
+                                x: 0px;
                                 y: 2px;
                                 width: parent.width;
-                                height: 42px;
+                                height: max(42px, row-layout.preferred-height);
                                 border-radius: 8px;
                                 border-width: 1px;
                                 background: item.idx == root.current-index
@@ -472,9 +487,11 @@ export component WordReadView inherits Rectangle {
                                     : (row-touch.has-hover ? Theme.border-hover : Theme.border-light);
                                 animate background, border-color { duration: 120ms; easing: ease-out; }
 
-                                HorizontalLayout {
+                                row-layout := HorizontalLayout {
                                     padding-left: 12px;
                                     padding-right: 12px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
                                     spacing: 10px;
                                     cross-axis-alignment: center;
 
@@ -488,20 +505,22 @@ export component WordReadView inherits Rectangle {
                                     }
                                     Text {
                                         text: root.hide-words ? "••••••" : item.word;
-                                        font-size: 15px;
+                                        font-size: root.sentence-mode ? 13px : 15px;
                                         font-weight: item.idx == root.current-index ? 700 : 600;
                                         color: item.idx == root.current-index ? Theme.amber-text : Theme.text-title;
                                         vertical-alignment: center;
+                                        horizontal-stretch: root.sentence-mode ? 1 : 0;
+                                        wrap: root.sentence-mode ? word-wrap : no-wrap;
                                     }
                                     if item.note != "" : Text {
                                         text: item.note;
                                         font-size: 12px;
                                         color: Theme.text-secondary;
                                         vertical-alignment: center;
-                                        horizontal-stretch: 1;
+                                        horizontal-stretch: root.sentence-mode ? 0 : 1;
                                         overflow: elide;
                                     }
-                                    if item.note == "" : Rectangle { horizontal-stretch: 1; }
+                                    if item.note == "" && !root.sentence-mode : Rectangle { horizontal-stretch: 1; }
                                     RiIcon {
                                         icon: Ri.volume;
                                         icon-size: 14px;
@@ -533,7 +552,7 @@ export component WordReadView inherits Rectangle {
 
                             RiButton {
                                 icon: Ri.skip-back;
-                                text: "上一词";
+                                text: root.sentence-mode ? "上一句" : "上一词";
                                 enabled: root.entries.length > 0;
                                 btn-height: 32px;
                                 clicked => { root.prev-word(); }
@@ -563,7 +582,7 @@ export component WordReadView inherits Rectangle {
                             }
                             RiButton {
                                 icon: Ri.skip-forward;
-                                text: "下一词";
+                                text: root.sentence-mode ? "下一句" : "下一词";
                                 enabled: root.entries.length > 0;
                                 btn-height: 32px;
                                 clicked => { root.next-word(); }

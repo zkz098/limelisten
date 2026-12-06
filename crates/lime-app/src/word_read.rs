@@ -128,6 +128,22 @@ fn split_pos_marker(word_part: &str, note_part: &str) -> (String, String) {
     (word_part.to_string(), note_part.to_string())
 }
 
+const MAX_SENTENCE_CHARS: usize = 220;
+
+/// 将长段文本按句切分为带读列表项，并附带词数统计作为备注。
+pub fn parse_sentence_list(raw: &str) -> Vec<ParsedWord> {
+    lime_tts::g2p::split_text_into_sentences(raw, MAX_SENTENCE_CHARS)
+        .into_iter()
+        .map(|sent| {
+            let wc = sent.split_whitespace().count();
+            ParsedWord {
+                word: sent,
+                note: format!("{wc} 词"),
+            }
+        })
+        .collect()
+}
+
 fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
     let voice_id = ui.get_tts_voice().to_string();
     let voice_id = if voice_id.is_empty() {
@@ -143,11 +159,17 @@ fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
         smart_multiplier: ui.get_wr_smart_multiplier().clamp(0.5, 4.0),
         fixed_pause_ms: ui.get_wr_fixed_pause_ms().clamp(200, 10_000) as u64,
         loop_list: ui.get_wr_loop_list(),
+        sentence_mode: ui.get_wr_sentence_mode(),
     }
 }
 
 fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
-    let parsed = parse_word_list(&ui.get_wr_input_text());
+    let raw = ui.get_wr_input_text();
+    let parsed = if ui.get_wr_sentence_mode() {
+        parse_sentence_list(&raw)
+    } else {
+        parse_word_list(&raw)
+    };
     let rows: Vec<WordListEntry> = parsed
         .iter()
         .enumerate()
@@ -159,6 +181,23 @@ fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
         .collect();
     ui.set_wr_entries(ModelRc::new(VecModel::from(rows)));
     parsed.into_iter().map(|p| p.word).collect()
+}
+
+fn ensure_tts_for_current_mode(ui: &MainWindow) -> bool {
+    if ui.get_wr_sentence_mode() {
+        if !paths::tts_installed() {
+            ui.set_status("长段文本带读需要下载 Kokoro-82M 本地推理引擎".into());
+            ui.set_show_bench_modal(true);
+            return false;
+        }
+        return true;
+    }
+    if !paths::tts_ready() {
+        ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
+        ui.set_show_bench_modal(true);
+        return false;
+    }
+    true
 }
 
 fn current_ui_words(ui: &MainWindow) -> Vec<String> {
@@ -178,9 +217,46 @@ where
     let ui_weak = ui.as_weak();
     ui.on_wr_parse_input(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
-        let words = sync_parsed_entries(&ui);
+        let items = sync_parsed_entries(&ui);
         ui.set_wr_current_index(-1);
-        ui.set_wr_live_status(format!("已解析 {} 个单词", words.len()).into());
+        let unit = if ui.get_wr_sentence_mode() {
+            "个句子"
+        } else {
+            "个单词"
+        };
+        ui.set_wr_live_status(format!("已解析 {} {unit}", items.len()).into());
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_mode = ctrl.clone();
+    let preset_mode = active_preset.clone();
+    ui.on_wr_toggle_sentence_mode(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        ctrl_mode.stop_read_list();
+        let next = !ui.get_wr_sentence_mode();
+        ui.set_wr_sentence_mode(next);
+        if next {
+            clear_preset_ui(&ui, &preset_mode);
+        }
+        let items = sync_parsed_entries(&ui);
+        ui.set_wr_current_index(-1);
+        if items.is_empty() {
+            ui.set_wr_live_status(
+                if next {
+                    "已切换至长句跟读模式"
+                } else {
+                    "已切换至单词带读模式"
+                }
+                .into(),
+            );
+        } else {
+            let msg = if next {
+                format!("长句模式：已切分 {} 句", items.len())
+            } else {
+                format!("单词模式：已解析 {} 词", items.len())
+            };
+            ui.set_wr_live_status(msg.into());
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -312,9 +388,7 @@ fn wire_playback_callbacks(ui: &MainWindow, ctrl: &TtsController) {
     let ctrl_start = ctrl.clone();
     ui.on_wr_start_or_resume(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
-        if !paths::tts_ready() {
-            ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
-            ui.set_show_bench_modal(true);
+        if !ensure_tts_for_current_mode(&ui) {
             return;
         }
         if ui.get_wr_is_paused() {
@@ -324,7 +398,12 @@ fn wire_playback_callbacks(ui: &MainWindow, ctrl: &TtsController) {
         }
         let words = sync_parsed_entries(&ui);
         if words.is_empty() {
-            ui.set_wr_live_status("请先输入或导入单词表".into());
+            let empty_msg = if ui.get_wr_sentence_mode() {
+                "请先输入或导入英文长段文本"
+            } else {
+                "请先输入或导入单词表"
+            };
+            ui.set_wr_live_status(empty_msg.into());
             return;
         }
         let cur = ui.get_wr_current_index();
@@ -352,9 +431,7 @@ fn wire_playback_callbacks(ui: &MainWindow, ctrl: &TtsController) {
     let ctrl_jump = ctrl.clone();
     ui.on_wr_jump_to_word(move |idx| {
         let Some(ui) = ui_weak.upgrade() else { return };
-        if !paths::tts_ready() {
-            ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
-            ui.set_show_bench_modal(true);
+        if !ensure_tts_for_current_mode(&ui) {
             return;
         }
         if idx < 0 {
@@ -432,7 +509,7 @@ fn wire_settings_callbacks(ui: &MainWindow, ctrl: &TtsController) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_word_list, ParsedWord};
+    use super::{parse_sentence_list, parse_word_list, ParsedWord};
 
     #[test]
     fn parses_plain_and_comma_separated_words() {
@@ -482,5 +559,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_paragraph_into_sentence_entries() {
+        let parsed =
+            parse_sentence_list("My first day at senior high was exciting. Everyone was friendly!");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].word, "My first day at senior high was exciting.");
+        assert_eq!(parsed[0].note, "8 词");
+        assert_eq!(parsed[1].word, "Everyone was friendly!");
+        assert_eq!(parsed[1].note, "3 词");
     }
 }
