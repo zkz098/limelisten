@@ -73,6 +73,7 @@ export component MainWindow inherits Window {
     in-out property <bool> word-read-mode: false;
     in-out property <bool> tts-installed: false;
     in-out property <bool> tts-ready: false;
+    in-out property <bool> tts-vc-missing: false;
     in-out property <string> tts-status: "";
     in-out property <string> tts-voice: "af_heart";
     in-out property <string> tts-voice-label: "Heart (美音女声·推荐)";
@@ -381,6 +382,7 @@ export component MainWindow inherits Window {
                 whisper-builds: root.whisper-builds;
                 tts-installed: root.tts-installed;
                 tts-ready: root.tts-ready;
+                tts-vc-missing: root.tts-vc-missing;
                 has-subtitles: root.has-subtitles;
                 tts-status: root.tts-status;
                 tts-voice-label: root.tts-voice-label;

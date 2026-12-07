@@ -54,6 +54,10 @@ pub struct Shared {
     /// 播放到文件末尾
     eof: AtomicBool,
     finished: AtomicBool,
+    /// 输出流异常（如热插拔拔掉音响/投影仪）
+    stream_failed: AtomicBool,
+    /// 引擎即将销毁，通知传输线程退出
+    quit: AtomicBool,
 }
 
 impl Shared {
@@ -83,6 +87,9 @@ impl Shared {
     }
     pub fn finished(&self) -> bool {
         self.finished.load(Relaxed)
+    }
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Relaxed)
     }
 }
 
@@ -126,11 +133,12 @@ impl Engine {
 
         // 优先用文件采样率（本机 WASAPI 支持 44.1k/48k）→ 避免重采样
         let want_rate = info.sample_rate;
-        let (config, resampling) = if let Some(cfg) = pick_config(&device, want_rate) {
-            (cfg, false)
-        } else {
-            (default_cfg.config(), true)
-        };
+        let (config, sample_format, resampling) =
+            if let Some((cfg, fmt)) = pick_config(&device, want_rate) {
+                (cfg, fmt, false)
+            } else {
+                (default_cfg.config(), default_cfg.sample_format(), true)
+            };
         let device_rate = config.sample_rate;
         let device_channels = config.channels as usize;
 
@@ -145,7 +153,14 @@ impl Engine {
         let (recycle_tx, recycle_rx) = bounded::<Vec<f32>>(QUEUE_BLOCKS + 4);
         let (cmd_tx, cmd_rx) = bounded::<Cmd>(32);
 
-        let stream = build_stream(&device, config, shared.clone(), rx, recycle_tx)?;
+        let stream = build_stream(
+            &device,
+            config,
+            sample_format,
+            shared.clone(),
+            rx,
+            recycle_tx,
+        )?;
         stream
             .play()
             .map_err(|e| Error::Decode(format!("stream play: {e}")))?;
@@ -216,38 +231,54 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.shared.quit.store(true, Relaxed);
         let _ = self.cmd.send(Cmd::Quit);
     }
 }
 
-fn pick_config(device: &cpal::Device, rate: u32) -> Option<cpal::StreamConfig> {
+fn pick_config(
+    device: &cpal::Device,
+    rate: u32,
+) -> Option<(cpal::StreamConfig, cpal::SampleFormat)> {
     let ranges = device.supported_output_configs().ok()?;
+    let mut fallback: Option<(cpal::StreamConfig, cpal::SampleFormat)> = None;
     for r in ranges {
         if r.channels() >= 1 && rate >= r.min_sample_rate() && rate <= r.max_sample_rate() {
-            // 用 F32 优先（我们的数据就是 f32）
-            if r.sample_format() == cpal::SampleFormat::F32 {
-                return Some(cpal::StreamConfig {
-                    channels: r.channels(),
-                    sample_rate: rate,
-                    buffer_size: cpal::BufferSize::Default,
-                });
+            let fmt = r.sample_format();
+            let cfg = cpal::StreamConfig {
+                channels: r.channels(),
+                sample_rate: rate,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            if fmt == cpal::SampleFormat::F32 {
+                return Some((cfg, fmt));
+            }
+            if fallback.is_none()
+                && matches!(
+                    fmt,
+                    cpal::SampleFormat::I16 | cpal::SampleFormat::U16 | cpal::SampleFormat::I32
+                )
+            {
+                fallback = Some((cfg, fmt));
             }
         }
     }
-    None
+    fallback
 }
 
 fn build_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
     shared: Arc<Shared>,
     rx: Receiver<(u64, Vec<f32>)>,
     recycle_tx: Sender<Vec<f32>>,
 ) -> Result<cpal::Stream> {
-    match device.default_output_config().map(|c| c.sample_format()) {
-        Ok(cpal::SampleFormat::F32) => build_typed::<f32>(device, config, shared, rx, recycle_tx),
-        Ok(cpal::SampleFormat::I16) => build_typed::<i16>(device, config, shared, rx, recycle_tx),
-        Ok(cpal::SampleFormat::U16) => build_typed::<u16>(device, config, shared, rx, recycle_tx),
+    match sample_format {
+        cpal::SampleFormat::F32 => build_typed::<f32>(device, config, shared, rx, recycle_tx),
+        cpal::SampleFormat::I16 => build_typed::<i16>(device, config, shared, rx, recycle_tx),
+        cpal::SampleFormat::U16 => build_typed::<u16>(device, config, shared, rx, recycle_tx),
+        cpal::SampleFormat::I32 => build_typed::<i32>(device, config, shared, rx, recycle_tx),
         _ => build_typed::<f32>(device, config, shared, rx, recycle_tx),
     }
 }
@@ -279,6 +310,7 @@ where
     let mut cur_pos = 0usize;
     let mut local_gen = 0u64;
     let sh = shared.clone();
+    let sh_err = shared;
     let stream = device
         .build_output_stream(
             config,
@@ -328,7 +360,10 @@ where
                     sh.out_consumed.fetch_add((n / dev_ch) as u64, Relaxed);
                 }
             },
-            move |e| eprintln!("[lime-audio] stream error: {e}"),
+            move |e| {
+                sh_err.stream_failed.store(true, Relaxed);
+                eprintln!("[lime-audio] stream error: {e}");
+            },
             None,
         )
         .map_err(|e| Error::Decode(format!("build_output_stream: {e}")))?;
@@ -462,6 +497,10 @@ fn worker_loop(
 
         // ---- 等待队列被回调清空（跳转生效的同步点）----
         if gen != shared.ack_gen.load(Relaxed) {
+            if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
+                shared.playing.store(false, Relaxed);
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -502,7 +541,13 @@ fn worker_loop(
             out.clear();
             out.resize(tail_frames * device_channels, 0.0);
             stretch.flush(&mut out);
-            let _ = send_block(&tx, gen, out);
+            if matches!(
+                send_block_checked(&tx, shared, gen, out, None),
+                SendOutcome::Disconnected
+            ) {
+                shared.playing.store(false, Relaxed);
+                return Ok(());
+            }
             shared.eof.store(true, Relaxed);
             shared.finished.store(true, Relaxed);
             playing = false;
@@ -566,21 +611,13 @@ fn worker_loop(
 
         let out_frames = out.len() / device_channels;
 
-        // ---- 入队（移动所有权；满时拿回来重试，不再 clone）----
-        let mut payload = Some(out);
-        while let Some(block) = payload.take() {
-            match tx.try_send((gen, block)) {
-                Ok(()) => break,
-                Err(TrySendError::Full(v)) => {
-                    std::thread::sleep(Duration::from_millis(3));
-                    if shared.gen.load(Relaxed) != gen {
-                        // 期间发生了跳转：这一块作废，缓冲放回池里复用
-                        free.push(v.1);
-                        break;
-                    }
-                    payload = Some(v.1);
-                }
-                Err(TrySendError::Disconnected(_)) => return Ok(()),
+        // ---- 入队（移动所有权；满时拿回来重试，设备断开或退出时立即收尾）----
+        match send_block_checked(&tx, shared, gen, out, Some(&mut free)) {
+            SendOutcome::Sent => {}
+            SendOutcome::Aborted => continue,
+            SendOutcome::Disconnected => {
+                shared.playing.store(false, Relaxed);
+                return Ok(());
             }
         }
 
@@ -632,150 +669,44 @@ fn worker_loop(
     }
 }
 
-fn send_block(
+enum SendOutcome {
+    Sent,
+    Aborted,
+    Disconnected,
+}
+
+fn send_block_checked(
     tx: &Sender<(u64, Vec<f32>)>,
+    shared: &Shared,
     gen: u64,
     block: Vec<f32>,
-) -> std::result::Result<(), ()> {
+    mut free: Option<&mut Vec<Vec<f32>>>,
+) -> SendOutcome {
     let mut b = block;
     loop {
         match tx.try_send((gen, b)) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return SendOutcome::Sent,
             Err(TrySendError::Full(v)) => {
-                b = v.1;
+                if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
+                    if let Some(pool) = free.as_deref_mut() {
+                        pool.push(v.1);
+                    }
+                    return SendOutcome::Disconnected;
+                }
                 std::thread::sleep(Duration::from_millis(3));
+                if shared.gen.load(Relaxed) != gen {
+                    if let Some(pool) = free.as_deref_mut() {
+                        pool.push(v.1);
+                    }
+                    return SendOutcome::Aborted;
+                }
+                b = v.1;
             }
-            Err(TrySendError::Disconnected(_)) => return Err(()),
+            Err(TrySendError::Disconnected(_)) => return SendOutcome::Disconnected,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_test_wav(path: &Path, sr: u32, secs: u32) {
-        let samples: Vec<f32> = (0..sr as usize * secs as usize)
-            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
-            .collect();
-        crate::render::write_wav(path, &samples, 1, sr).expect("write test wav");
-    }
-
-    /// 直接驱动 `worker_loop`（不依赖真实声卡），模拟音频回调消费 + 缓冲回收：
-    /// 验证队列产出、回收通道、位置推进都能正常工作。
-    #[test]
-    fn worker_loop_produces_and_recycles() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("lime_engine_test_{}.wav", std::process::id()));
-        write_test_wav(&path, 48_000, 2);
-
-        let shared = Arc::new(Shared::default());
-        shared.speed_milli.store(1000, Relaxed);
-        shared.duration_ms.store(2000, Relaxed);
-
-        let (tx, rx) = bounded::<(u64, Vec<f32>)>(8);
-        let (recycle_tx, recycle_rx) = bounded::<Vec<f32>>(16);
-        let (cmd_tx, cmd_rx) = bounded::<Cmd>(8);
-        cmd_tx.send(Cmd::Play).unwrap();
-
-        let sh = shared.clone();
-        let p = path.clone();
-        let worker = std::thread::spawn(move || {
-            worker_loop(&p, &sh, tx, recycle_rx, cmd_rx, 48_000, 1, 0).unwrap();
-        });
-
-        // 模拟回调：消费队列帧（计入 out_consumed），并把缓冲回收给 worker 复用
-        let mut got = 0usize;
-        let mut recycled = 0usize;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(300)) {
-                Ok((_g, v)) => {
-                    got += v.len();
-                    shared.out_consumed.fetch_add(v.len() as u64, Relaxed);
-                    let _ = recycle_tx.try_send(v);
-                    recycled += 1;
-                }
-                Err(_) if shared.finished() => break,
-                Err(_) => {}
-            }
-        }
-        // 收尾：把剩余的块也消费掉
-        while let Ok((_g, v)) = rx.try_recv() {
-            got += v.len();
-            shared.out_consumed.fetch_add(v.len() as u64, Relaxed);
-            let _ = recycle_tx.try_send(v);
-        }
-        assert!(got >= 96_000, "只产出 {got} 帧（2 s @48k 应为 96000+）");
-        assert!(recycled > 0, "没有块被回收");
-        // 消费与产出同步后，可听位置应明显推进
-        let pos_before = shared.pos_ms();
-        assert!(pos_before > 800, "位置没有推进: {pos_before}");
-
-        // seek 后位置应立即回退到目标附近
-        cmd_tx.send(Cmd::Seek(0)).unwrap();
-        let t0 = std::time::Instant::now();
-        while t0.elapsed() < Duration::from_secs(2) && shared.pos_ms() > 1000 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            shared.pos_ms() <= 1000,
-            "seek 后位置 {} 未回退",
-            shared.pos_ms()
-        );
-
-        let _ = cmd_tx.send(Cmd::Quit);
-        let _ = worker.join();
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// 验证以非零起点启动 worker_loop 时，播放位置直接继承设定值，不会被重置为 0。
-    #[test]
-    fn worker_loop_starts_at_specified_position() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "lime_engine_start_pos_test_{}.wav",
-            std::process::id()
-        ));
-        write_test_wav(&path, 48_000, 3); // 3 秒音频
-
-        let shared = Arc::new(Shared::default());
-        shared.speed_milli.store(1000, Relaxed);
-        shared.duration_ms.store(3000, Relaxed);
-        shared.pos_ms.store(1000, Relaxed);
-
-        let (tx, rx) = bounded::<(u64, Vec<f32>)>(8);
-        let (recycle_tx, recycle_rx) = bounded::<Vec<f32>>(16);
-        let (cmd_tx, cmd_rx) = bounded::<Cmd>(8);
-        cmd_tx.send(Cmd::Play).unwrap();
-
-        let sh = shared.clone();
-        let p = path.clone();
-        let worker = std::thread::spawn(move || {
-            worker_loop(&p, &sh, tx, recycle_rx, cmd_rx, 48_000, 1, 1000).unwrap();
-        });
-
-        // 模拟回调消费
-        let mut got = 0usize;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(300)) {
-                Ok((_g, v)) => {
-                    got += v.len();
-                    shared.out_consumed.fetch_add(v.len() as u64, Relaxed);
-                    let _ = recycle_tx.try_send(v);
-                }
-                Err(_) if shared.finished() => break,
-                Err(_) => {}
-            }
-        }
-        assert!(got > 0, "应产出帧");
-        let pos = shared.pos_ms();
-        // 初始起点为 1000 ms，最终位置必须 >= 1000 ms，绝不应回滚到 0
-        assert!(pos >= 1000, "初始位置被重置: {pos}");
-
-        let _ = cmd_tx.send(Cmd::Quit);
-        let _ = worker.join();
-        let _ = std::fs::remove_file(&path);
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

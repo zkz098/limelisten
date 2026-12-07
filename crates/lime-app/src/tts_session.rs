@@ -4,8 +4,46 @@ use crate::{paths, MainWindow};
 use crossbeam_channel::Receiver;
 use lime_audio::OneShotPlayer;
 use lime_tts::{TtsConfig, TtsService, DEFAULT_VOICE_ID};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+fn is_fatal_tts_error(msg: &str) -> bool {
+    lime_tts::is_vc_runtime_error(msg)
+        || msg.contains("ONNX Runtime")
+        || msg.contains("加载 Kokoro 模型失败")
+        || msg.contains("下载 Kokoro-82M")
+        || msg.contains("下载本地推理引擎")
+}
+
+/// 当检测到缺失 VC++ 运行库导致本地 TTS 引擎无法加载时，弹出一次性引导提示框（不阻塞 UI 线程）。
+pub(crate) fn prompt_vc_runtime_once(ui_weak: &slint::Weak<MainWindow>) {
+    static VC_PROMPT_SHOWN: AtomicBool = AtomicBool::new(false);
+    if VC_PROMPT_SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let ui_weak = ui_weak.clone();
+    std::thread::spawn(move || {
+        let res = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("缺少 VC++ 运行库 (x64)")
+            .set_description(
+                "单词/长句本地朗读 (ONNX Runtime) 依赖 Microsoft Visual C++ 2015-2022 运行库 (x64)。\n\n点击「确定」打开微软官方下载页（安装后重试即可）。",
+            )
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show();
+        let open = res == rfd::MessageDialogResult::Ok;
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_tts_vc_missing(true);
+                ui.set_tts_status("缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64".into());
+                if open {
+                    ui.invoke_open_url(lime_tts::VC_REDIST_URL.into());
+                }
+            }
+        });
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct WordReadConfig {
@@ -137,14 +175,13 @@ fn ensure_service_and_player(
     player: &mut Option<Arc<OneShotPlayer>>,
     voice_id: &str,
     speed: f32,
-    ui_weak: &slint::Weak<MainWindow>,
-) -> bool {
+) -> Result<(), String> {
     let dylib = paths::find_onnxruntime_dylib();
     let model = paths::find_tts_model();
     let voices = paths::find_tts_voices();
     let packs = paths::find_limeword_packs();
     if packs.is_empty() && (dylib.is_none() || model.is_none() || voices.is_none()) {
-        return false;
+        return Err("请先下载带读引擎或导入 .limeword".to_string());
     }
     let svc = service.get_or_insert_with(|| {
         TtsService::new(TtsConfig {
@@ -160,16 +197,16 @@ fn ensure_service_and_player(
     svc.ensure_limeword_packs(&packs);
     svc.update_voice(voice_id);
     svc.update_speed(speed);
+    if player.as_ref().is_some_and(|p| p.is_failed()) {
+        *player = None;
+    }
     if player.is_none() {
         match OneShotPlayer::new() {
             Ok(p) => *player = Some(Arc::new(p)),
-            Err(e) => {
-                push_status(ui_weak, format!("音频设备打开失败: {e}"));
-                return false;
-            }
+            Err(e) => return Err(format!("音频设备打开失败: {e}")),
         }
     }
-    true
+    Ok(())
 }
 
 fn wait_or_cmd(rx: &Receiver<TtsCmd>, dur: Duration) -> Option<TtsCmd> {
@@ -205,13 +242,20 @@ fn handle_speak_once(
             "已暂停（单字带读）".into(),
         );
     }
-    if !ensure_service_and_player(service, player, voice_id, speed, ui_weak) {
+    if let Err(msg) = ensure_service_and_player(service, player, voice_id, speed) {
+        push_status(ui_weak, msg);
         return;
     }
     if let (Some(svc), Some(p)) = (service.as_mut(), player.as_ref()) {
         match svc.speak_samples(text) {
             Ok((samples, rate)) => p.play_mono(&samples, rate),
-            Err(e) => push_status(ui_weak, format!("带读失败: {e}")),
+            Err(e) => {
+                let msg = e.to_string();
+                push_status(ui_weak, format!("带读失败: {msg}"));
+                if lime_tts::is_vc_runtime_error(&msg) {
+                    prompt_vc_runtime_once(ui_weak);
+                }
+            }
         }
     }
 }
@@ -359,15 +403,10 @@ fn step_read_session(
     let word = session.words[session.idx].clone();
     let cfg = session.config.clone();
     let preview = preview_item(&word, 36);
-    if !ensure_service_and_player(service, player, &cfg.voice_id, cfg.speed, ui_weak) {
+    if let Err(msg) = ensure_service_and_player(service, player, &cfg.voice_id, cfg.speed) {
         session.active = false;
-        push_wr_state(
-            ui_weak,
-            -1,
-            false,
-            false,
-            "请先下载带读引擎或导入 .limeword".into(),
-        );
+        push_wr_state(ui_weak, -1, false, false, msg.clone());
+        push_status(ui_weak, msg);
         return None;
     }
 
@@ -380,7 +419,18 @@ fn step_read_session(
     let (samples, rate) = match synth_res {
         Ok(res) => res,
         Err(e) => {
-            push_wr_status(ui_weak, format!("跳过 `{preview}`: {e}"));
+            let msg = e.to_string();
+            if is_fatal_tts_error(&msg) {
+                session.active = false;
+                session.paused = false;
+                push_wr_state(ui_weak, -1, false, false, msg.clone());
+                push_status(ui_weak, msg.clone());
+                if lime_tts::is_vc_runtime_error(&msg) {
+                    prompt_vc_runtime_once(ui_weak);
+                }
+                return None;
+            }
+            push_wr_status(ui_weak, format!("跳过 `{preview}`: {msg}"));
             session.idx += 1;
             return wait_or_cmd(rx, Duration::from_millis(250));
         }
@@ -538,5 +588,17 @@ mod tests {
             compute_pause_ms_for_mode(15_000, true, 2.0, 1500, true),
             20_000
         );
+    }
+
+    #[test]
+    fn fatal_tts_error_stops_batch_reading() {
+        assert!(super::is_fatal_tts_error(
+            &lime_tts::vc_runtime_missing_message()
+        ));
+        assert!(super::is_fatal_tts_error("加载 ONNX Runtime 失败: error"));
+        assert!(super::is_fatal_tts_error(
+            "长段文本带读需要下载 Kokoro-82M 本地推理引擎"
+        ));
+        assert!(!super::is_fatal_tts_error("句子中不包含可朗读的英文内容"));
     }
 }

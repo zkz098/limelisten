@@ -162,7 +162,7 @@ fn main() -> anyhow::Result<()> {
         }
         // limelisten <音频|limed>：直接带着文件启动（也方便系统“打开方式”）
         Some(p) if !p.starts_with("--") && Path::new(p).is_file() => {
-            gui::run_with(Some(std::path::PathBuf::from(p)))
+            run_gui_with_dialog(Some(std::path::PathBuf::from(p)))
         }
         Some("--help") | Some("-h") => {
             println!(
@@ -182,8 +182,20 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        _ => gui::run(),
+        _ => run_gui_with_dialog(None),
     }
+}
+
+fn run_gui_with_dialog(open: Option<std::path::PathBuf>) -> anyhow::Result<()> {
+    if let Err(e) = gui::run_with(open) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("limelisten 启动失败")
+            .set_description(format!("{e}"))
+            .show();
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 引擎集成测试：真实开卡 → 放音 → 量位置推进 → 跳转 → 变速 → 自动暂停点

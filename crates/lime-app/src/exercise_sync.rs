@@ -91,6 +91,57 @@ pub fn resolve_material_for_ui(
         .or_else(|| exercises.first())
 }
 
+/// 判断是否应该应用自动播放进度同步：
+/// 当用户在演示模式手动翻页后，只要播放进度仍停留在发起翻页时的材料，保持手动页；
+/// 一旦播放进入其他材料，则清除手动覆盖并恢复自动同步。
+pub fn should_apply_exercise_sync(manual_sync_mat: &mut Option<u32>, resolved_mat: u32) -> bool {
+    if *manual_sync_mat == Some(resolved_mat) {
+        return false;
+    }
+    *manual_sync_mat = None;
+    true
+}
+
+/// 查找某道小题对应的音频起始位置（毫秒）：
+/// 1. 优先匹配标有「第 N 题」的子章节（不误匹配「第 N 遍」）；
+/// 2. 否则反查该题所属的材料序号（跳过「引言」章节，按 1-based 匹配材料起始时间）。
+pub fn find_question_seek_ms(
+    chapters: &[Chapter],
+    exercises: &[MaterialExercise],
+    q_num: u32,
+    fallback_mat_ord: u32,
+) -> Option<u64> {
+    let q_tag = format!("第 {q_num} 题");
+    let q_compact = format!("第{q_num}题");
+    if let Some(ch) = chapters
+        .iter()
+        .find(|c| !c.is_material() && (c.title.contains(&q_tag) || c.title.contains(&q_compact)))
+    {
+        return Some(ch.start_ms);
+    }
+
+    let target_mat_ord = exercises
+        .iter()
+        .find(|m| m.questions.iter().any(|q| q.num == q_num))
+        .map(|m| m.material_ordinal)
+        .unwrap_or(fallback_mat_ord);
+
+    if target_mat_ord == 0 {
+        return None;
+    }
+
+    let mut non_intro_ord = 0u32;
+    for c in chapters {
+        if c.is_material() && c.title.trim() != lime_core::INTRO_TITLE {
+            non_intro_ord += 1;
+            if non_intro_ord == target_mat_ord {
+                return Some(c.start_ms);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +214,48 @@ mod tests {
         assert_eq!(
             resolve_material_for_ui(&exs, 1, None).map(|m| m.material_ordinal),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn manual_step_holds_until_audio_enters_next_material() {
+        let mut manual = Some(1);
+        assert!(!should_apply_exercise_sync(&mut manual, 1));
+        assert_eq!(manual, Some(1));
+
+        assert!(should_apply_exercise_sync(&mut manual, 2));
+        assert_eq!(manual, None);
+
+        assert!(should_apply_exercise_sync(&mut manual, 2));
+    }
+
+    #[test]
+    fn find_question_seek_ignores_pass_subchapters_and_skips_intro() {
+        use lime_core::ExerciseQuestion;
+
+        let chapters = vec![
+            make_mat(0, 1, 0, 10_000, lime_core::INTRO_TITLE),
+            make_pass(1, 1, 0, 2_000, 8_000),
+            make_mat(2, 2, 10_000, 30_000, "材料 1"),
+            make_pass(3, 1, 2, 10_000, 20_000),
+            make_pass(4, 2, 2, 20_000, 30_000),
+            make_mat(5, 3, 30_000, 60_000, "材料 2"),
+            make_pass(6, 1, 5, 30_000, 45_000),
+        ];
+        let exercises = vec![
+            MaterialExercise::new(1, "材料 1", vec![ExerciseQuestion::new(1, "Q1", vec![])]),
+            MaterialExercise::new(2, "材料 2", vec![ExerciseQuestion::new(2, "Q2", vec![])]),
+        ];
+
+        // 不能误匹配材料 1 下属的 "第 2 遍"，应落到材料 2 起点 30_000
+        assert_eq!(
+            find_question_seek_ms(&chapters, &exercises, 2, 1),
+            Some(30_000)
+        );
+        // 不能误匹配引言下的 "第 1 遍"，应落到材料 1 起点 10_000
+        assert_eq!(
+            find_question_seek_ms(&chapters, &exercises, 1, 2),
+            Some(10_000)
         );
     }
 }

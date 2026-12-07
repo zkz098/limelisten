@@ -14,7 +14,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub use engine::ensure_ort_env;
+pub use engine::{
+    ensure_ort_env, is_vc_runtime_error, vc_runtime_available, vc_runtime_missing_message,
+    VC_REDIST_URL,
+};
 pub use limeword::{LimeWordMeta, LimeWordPack};
 pub use vocab::KOKORO_SAMPLE_RATE;
 pub use voices::{VoiceMeta, DEFAULT_VOICE_ID, PRESET_VOICES};

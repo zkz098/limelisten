@@ -33,6 +33,7 @@ enum Msg {
     AnalyzeDone(Box<AnalysisCore>),
     TranscribeProgress(f32),
     TranscribeDone {
+        path: PathBuf,
         sentences: Vec<Sentence>,
         chapters: Vec<Chapter>,
     },
@@ -126,6 +127,8 @@ struct GuiState {
     active_material_ordinal: u32,
     /// 当前播放处于的小题题号
     active_question_num: Option<u32>,
+    /// 演示模式手动翻页时记录的音频材料序号，防止定时器弹回
+    manual_exercise_sync_mat: Option<u32>,
     /// 播放进度异步写线程
     progress_saver: Option<ProgressSaver>,
     /// whisper-cli 可用性检查缓存（路径 + mtime + 结果），避免下载进度回调反复起子进程
@@ -161,6 +164,7 @@ impl Default for GuiState {
             exercise_submitted: false,
             active_material_ordinal: 1,
             active_question_num: None,
+            manual_exercise_sync_mat: None,
             progress_saver: None,
             whisper_check: None,
             ocr_papers: Vec::new(),
@@ -737,15 +741,11 @@ fn run_gui_benchmark(tx: Sender<Msg>, audio_path: Option<PathBuf>) {
     let _ = tx.send(Msg::BenchDone { summary });
 }
 
-pub fn run() -> anyhow::Result<()> {
-    run_with(None)
-}
-
 /// `open`: 启动时直接加载的音频 / `.limed`（`limelisten <文件>`，便于“打开方式”与验收）。
 pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     let db_path = paths::data_dir().join("library.redb");
-    let store = Rc::new(RefCell::new(Store::open(&db_path)?));
+    let store = Rc::new(RefCell::new(open_store_friendly(&db_path)?));
     let state = Rc::new(RefCell::new(GuiState {
         speed: 1.0,
         auto_pause: false,
@@ -929,6 +929,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                         let mut sents = t.sentences;
                         assign_sentences_to_chapters(&mut sents, &rep.chapters);
                         let _ = tx2.send(Msg::TranscribeDone {
+                            path: core.path.clone(),
                             sentences: sents,
                             chapters: rep.chapters,
                         });
@@ -1247,14 +1248,18 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let tts_ctrl_exp = tts_ctrl.clone();
         ui.on_export_limeword(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let st = state.borrow();
-            let stem = st
-                .core
-                .as_ref()
-                .and_then(|c| c.path.file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("vocab");
-            tts_ctrl_exp.export_limeword_from_words(&ui, &st.current_words, stem);
+            let (words, stem) = {
+                let st = state.borrow();
+                let stem = st
+                    .core
+                    .as_ref()
+                    .and_then(|c| c.path.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("vocab")
+                    .to_string();
+                (st.current_words.clone(), stem)
+            };
+            tts_ctrl_exp.export_limeword_from_words(&ui, &words, &stem);
         });
     }
     {
@@ -1466,73 +1471,8 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_export_subtitles(move |fmt| {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let st = state.borrow();
-            if st.sentences.is_empty() {
-                ui.set_status("无字幕数据".into());
-                return;
-            }
-            let base_name = st
-                .path
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "subtitles".into());
-
-            let ext = fmt.as_str();
-            let filter_name = match ext {
-                "lrc" => "LRC 歌词 (*.lrc)",
-                "txt" => "TXT 纯文本 (*.txt)",
-                _ => "SRT 字幕 (*.srt)",
-            };
-
-            let save_dialog = rfd::FileDialog::new()
-                .set_file_name(format!("{base_name}.{ext}"))
-                .add_filter(filter_name, &[ext]);
-
-            let Some(save_path) = save_dialog.save_file() else {
-                return;
-            };
-
-            let content = match ext {
-                "lrc" => {
-                    let mut out = String::new();
-                    for s in &st.sentences {
-                        out.push_str(&format!("{}{}\n", fmt_lrc_time(s.start_ms), s.text.trim()));
-                    }
-                    out
-                }
-                "txt" => {
-                    let mut out = String::new();
-                    for s in &st.sentences {
-                        out.push_str(&format!("{}\n", s.text.trim()));
-                    }
-                    out
-                }
-                _ => {
-                    let mut out = String::new();
-                    for (i, s) in st.sentences.iter().enumerate() {
-                        out.push_str(&format!(
-                            "{}\n{} --> {}\n{}\n\n",
-                            i + 1,
-                            fmt_srt_time(s.start_ms),
-                            fmt_srt_time(s.end_ms),
-                            s.text.trim()
-                        ));
-                    }
-                    out
-                }
-            };
-
-            match std::fs::write(&save_path, content.as_bytes()) {
-                Ok(_) => ui.set_status(
-                    format!(
-                        "已导出 {}",
-                        save_path.file_name().unwrap_or_default().to_string_lossy()
-                    )
-                    .into(),
-                ),
-                Err(e) => ui.set_status(format!("导出失败: {e}").into()),
+            if let Some(ui) = ui_weak.upgrade() {
+                export_subtitles_dialog(&ui, &state, fmt.as_str());
             }
         });
     }
@@ -2002,18 +1942,9 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_step_exercise_material(move |dir| {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            if st.exercises.is_empty() {
-                return;
+            if let Some(ui) = ui_weak.upgrade() {
+                step_exercise_material(&ui, &mut state.borrow_mut(), dir);
             }
-            st.active_material_ordinal = crate::exercise_sync::step_material_ordinal(
-                st.active_material_ordinal,
-                st.exercises.len(),
-                dir,
-            );
-            st.active_question_num = None;
-            refresh_exercise_ui(&ui, &st);
         });
     }
 
@@ -2034,36 +1965,8 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_seek_to_question(move |num| {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let target_ms = {
-                let st = state.borrow();
-                let Some(core) = st.core.as_ref() else { return };
-                let ch = core.chapters.iter().find(|c| {
-                    !c.is_material()
-                        && (c.ordinal == num as u32
-                            || c.title.contains(&format!("第 {num} 遍"))
-                            || c.title.contains(&format!("第 {num} 题")))
-                });
-                if let Some(c) = ch {
-                    Some(c.start_ms)
-                } else {
-                    let cur_mat_ord = st.active_material_ordinal;
-                    core.chapters
-                        .iter()
-                        .find(|c| c.is_material() && c.ordinal == cur_mat_ord)
-                        .map(|c| c.start_ms)
-                }
-            };
-
-            if let Some(ms) = target_ms {
-                let st = state.borrow();
-                if let Some(eng) = st.engine.as_ref() {
-                    eng.seek_ms(ms);
-                    eng.play();
-                    ui.set_position(ms as f32);
-                    ui.set_playing(true);
-                    ui.set_status(format!("跳转至第 {num} 题").into());
-                }
+            if let Some(ui) = ui_weak.upgrade() {
+                seek_to_question(&ui, &mut state.borrow_mut(), num);
             }
         });
     }
@@ -2222,82 +2125,22 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                             }
                         }
                         Msg::TranscribeDone {
+                            path,
                             sentences,
                             chapters,
                         } => {
-                            ui.set_transcribe_progress(-1.0);
-                            ui.set_has_subtitles(true);
-                            last_sentence.set(usize::MAX);
-                            let mut st = state.borrow_mut();
-                            if let Some(mid) = st.media_id {
-                                let fp = crate::cli::asr_fingerprint().unwrap_or_default();
-                                let model = crate::cli::asr_model_label();
-                                let _ = store.borrow().save_sentences(mid, &sentences);
-                                let _ = store.borrow().save_analysis(mid, &model, &fp, "");
-                            }
-                            refresh_media_list(&ui, &store.borrow(), &mut st);
-                            // 切分可能因「同材料重复朗读」被合并：刷新章节树并落库
-                            let changed = st
-                                .core
-                                .as_ref()
-                                .map(|c| c.chapters != chapters)
-                                .unwrap_or(false);
-                            let mut summary = format!("转写完成：{} 句", sentences.len());
-                            if changed {
-                                let fresh = canonical_chapters(&chapters);
-                                let saved = save_and_reload_chapters(&store, st.media_id, fresh);
-                                if let Some(core) = st.core.as_mut() {
-                                    core.chapters = saved.clone();
-                                }
-                                let hidden = hidden_rows(&saved, &st.collapsed_materials);
-                                let current = uncloak_current(&saved, &hidden, ui.get_current());
-                                set_chapter_rows(&ui, &saved, &st.collapsed_materials);
-                                ui.set_current(current);
-                                ui.set_has_chapters(!saved.is_empty());
-                                summary = format!(
-                                    "转写完成：{} 句 · {}",
-                                    sentences.len(),
-                                    chapters_summary(&saved)
-                                );
-                            }
-                            st.sentences = sentences;
-                            ui.set_status(summary.into());
+                            handle_transcribe_done(
+                                Some(&ui),
+                                &mut state.borrow_mut(),
+                                &store,
+                                &last_sentence,
+                                path,
+                                sentences,
+                                chapters,
+                            );
                         }
                         Msg::AnalyzeDone(core) => {
-                            let core = *core;
-                            let fresh = canonical_chapters(&core.chapters);
-                            let mut st = state.borrow_mut();
-                            // 落库 + 回读：人工锁定过的章节会原地保留人工边界
-                            let chapters = save_and_reload_chapters(&store, st.media_id, fresh);
-                            let hidden = hidden_rows(&chapters, &st.collapsed_materials);
-                            let current = uncloak_current(&chapters, &hidden, ui.get_current());
-                            let rows = chapter_rows_from_list(&chapters, &st.collapsed_materials);
-                            let summary = chapters_summary(&chapters);
-                            let _strong =
-                                core.chimes.iter().filter(|c| c.confidence >= 0.35).count();
-                            ui.set_chapter_total(chapters.len() as i32);
-                            ui.set_chapters(ModelRc::new(VecModel::from(rows)));
-                            ui.set_current(current);
-                            ui.set_has_chapters(!chapters.is_empty());
-                            ui.set_duration(core.info.duration_ms as f32);
-                            ui.set_chime_info(summary.clone().into());
-                            ui.set_status(format!("切分完成：{summary}").into());
-                            if st.media_id.is_some() {
-                                refresh_media_list(&ui, &store.borrow(), &mut st);
-                            }
-                            let idx = ui.get_current().max(0) as usize;
-                            let range = chapters.get(idx).map(|c| (c.start_ms, c.end_ms));
-                            st.core = Some(AnalysisCore {
-                                path: core.path,
-                                info: core.info,
-                                structure: core.structure,
-                                chimes: core.chimes,
-                                chapters,
-                            });
-                            if let (Some(eng), Some((a, b))) = (st.engine.as_ref(), range) {
-                                eng.set_loop(a, b, st.loop_count);
-                                eng.set_stop_at(if st.auto_pause { b } else { 0 });
-                            }
+                            handle_analyze_done(Some(&ui), &mut state.borrow_mut(), &store, *core);
                         }
                     }
                 }
@@ -2321,51 +2164,62 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
 
                 // 引擎进度
                 let mut pos = ui.get_position() as u64;
+                let mut stream_dead = false;
                 {
                     let st = state.borrow();
                     if let Some(eng) = st.engine.as_ref() {
                         let sh = eng.shared();
-                        pos = sh.pos_ms();
-                        ui.set_position(pos as f32);
-                        ui.set_playing(sh.playing());
-                        let underruns = sh.underruns();
-                        if last_underruns.get() != underruns {
-                            last_underruns.set(underruns);
-                            ui.set_underruns(format!("underrun {underruns}").into());
-                        }
-                        if sh.take_reached_stop() {
-                            let cur = ui.get_current();
-                            let next = match st.core.as_ref() {
-                                Some(core) if !core.chapters.is_empty() => {
-                                    let hidden =
-                                        hidden_rows(&core.chapters, &st.collapsed_materials);
-                                    step_visible(&core.chapters, &hidden, cur, 1)
-                                }
-                                _ => cur,
-                            };
-                            if next != cur && st.auto_pause {
-                                ui.set_current(next);
-                                if let Some((a, b)) = st.range(next as usize) {
-                                    eng.set_loop(a, b, st.loop_count);
-                                    eng.set_stop_at(b);
-                                }
-                                ui.set_status("已暂停".into());
+                        if sh.stream_failed() {
+                            stream_dead = true;
+                        } else {
+                            pos = sh.pos_ms();
+                            ui.set_position(pos as f32);
+                            ui.set_playing(sh.playing());
+                            let underruns = sh.underruns();
+                            if last_underruns.get() != underruns {
+                                last_underruns.set(underruns);
+                                ui.set_underruns(format!("underrun {underruns}").into());
                             }
-                            if let Some(mid) = st.media_id {
-                                if cur >= 0 {
-                                    let _ = store.borrow().bump_stat(mid, (cur + 1) as i64, false);
+                            if sh.take_reached_stop() {
+                                let cur = ui.get_current();
+                                let next = match st.core.as_ref() {
+                                    Some(core) if !core.chapters.is_empty() => {
+                                        let hidden =
+                                            hidden_rows(&core.chapters, &st.collapsed_materials);
+                                        step_visible(&core.chapters, &hidden, cur, 1)
+                                    }
+                                    _ => cur,
+                                };
+                                if next != cur && st.auto_pause {
+                                    ui.set_current(next);
+                                    if let Some((a, b)) = st.range(next as usize) {
+                                        eng.set_loop(a, b, st.loop_count);
+                                        eng.set_stop_at(b);
+                                    }
+                                    ui.set_status("已暂停".into());
                                 }
-                                // 自动暂停点直接落一次进度，避免等下一次周期保存
-                                queue_progress(
-                                    &st,
-                                    &store.borrow(),
-                                    mid,
-                                    pos,
-                                    (cur.max(0) + 1) as u32,
-                                );
+                                if let Some(mid) = st.media_id {
+                                    if cur >= 0 {
+                                        let _ =
+                                            store.borrow().bump_stat(mid, (cur + 1) as i64, false);
+                                    }
+                                    // 自动暂停点直接落一次进度，避免等下一次周期保存
+                                    queue_progress(
+                                        &st,
+                                        &store.borrow(),
+                                        mid,
+                                        pos,
+                                        (cur.max(0) + 1) as u32,
+                                    );
+                                }
                             }
                         }
                     }
+                }
+                if stream_dead {
+                    state.borrow_mut().engine = None;
+                    ui.set_playing(false);
+                    ui.set_status("音频输出设备已断开，请重新点击播放恢复".into());
                 }
 
                 // 时间显示
@@ -2505,6 +2359,7 @@ fn load_or_analyze_media(
     ui.set_chime_info("".into());
     ui.set_playing(false);
     ui.set_position(0.0);
+    ui.set_transcribe_progress(-1.0);
 
     let Ok(info) = lime_audio::probe(&path) else {
         ui.set_status(format!("解析失败: {}", path.display()).into());
@@ -2547,6 +2402,7 @@ fn load_or_analyze_media(
         st.sentences.clear();
         st.current_words.clear();
         st.engine = None;
+        st.manual_exercise_sync_mat = None;
     }
 
     // ① 优先检查是否有符合同名 .limed 预切分转译缓存
@@ -3269,6 +3125,7 @@ fn select_chapter_row(ui: &MainWindow, st: &mut GuiState, idx: i32) {
     if idx < 0 {
         return;
     }
+    st.manual_exercise_sync_mat = None;
     ui.set_current(idx);
     if let Some((a, b)) = st.range(idx as usize) {
         apply_range(st, ui, a, b);
@@ -3330,6 +3187,7 @@ fn apply_imported_exercises(ui: &MainWindow, st: &mut GuiState, parsed: Vec<Mate
     st.exercises = parsed;
     st.user_answers.clear();
     st.exercise_submitted = false;
+    st.manual_exercise_sync_mat = None;
     let pos_ms = st
         .engine
         .as_ref()
@@ -3351,10 +3209,245 @@ fn update_exercise_sync(ui: &MainWindow, st: &mut GuiState, pos_ms: u64) {
         pos_ms,
         st.active_material_ordinal,
     );
+    if !crate::exercise_sync::should_apply_exercise_sync(&mut st.manual_exercise_sync_mat, mat_ord)
+    {
+        return;
+    }
     if mat_ord != st.active_material_ordinal || q_num != st.active_question_num {
         st.active_material_ordinal = mat_ord;
         st.active_question_num = q_num;
         refresh_exercise_ui(ui, st);
+    }
+}
+
+fn open_store_friendly(db_path: &Path) -> anyhow::Result<Store> {
+    Store::open(db_path).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("already open")
+            || msg.contains("DatabaseAlreadyOpen")
+            || msg.contains("lock")
+        {
+            anyhow::anyhow!(
+                "limelisten 已在运行中（本地数据库被另一实例占用），请切换到已打开的窗口。"
+            )
+        } else {
+            anyhow::anyhow!("打开本地数据库失败: {msg}")
+        }
+    })
+}
+
+fn step_exercise_material(ui: &MainWindow, st: &mut GuiState, dir: i32) {
+    if st.exercises.is_empty() {
+        return;
+    }
+    let pos_ms = st
+        .engine
+        .as_ref()
+        .map(|e| e.shared().pos_ms())
+        .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
+    if let Some(core) = st.core.as_ref().filter(|c| !c.chapters.is_empty()) {
+        let (resolved_mat, _) = crate::exercise_sync::resolve_exercise_sync(
+            &core.chapters,
+            pos_ms,
+            st.active_material_ordinal,
+        );
+        st.manual_exercise_sync_mat = Some(resolved_mat);
+    }
+    st.active_material_ordinal = crate::exercise_sync::step_material_ordinal(
+        st.active_material_ordinal,
+        st.exercises.len(),
+        dir,
+    );
+    st.active_question_num = None;
+    refresh_exercise_ui(ui, st);
+}
+
+fn seek_to_question(ui: &MainWindow, st: &mut GuiState, num: i32) {
+    let target_ms = st.core.as_ref().and_then(|core| {
+        crate::exercise_sync::find_question_seek_ms(
+            &core.chapters,
+            &st.exercises,
+            num.max(0) as u32,
+            st.active_material_ordinal,
+        )
+    });
+    let Some(ms) = target_ms else { return };
+    let created = st.engine.is_none();
+    if created {
+        let Some(path) = st.path.as_ref() else { return };
+        match Engine::new_at(path, ms) {
+            Ok(eng) => {
+                eng.set_speed(st.speed);
+                st.engine = Some(eng);
+            }
+            Err(e) => {
+                ui.set_status(format!("播放失败: {e}").into());
+                return;
+            }
+        }
+    }
+    st.manual_exercise_sync_mat = None;
+    if let Some(eng) = st.engine.as_ref() {
+        if !created {
+            eng.seek_ms(ms);
+        }
+        eng.play();
+        ui.set_position(ms as f32);
+        ui.set_playing(true);
+        ui.set_status(format!("跳转至第 {num} 题").into());
+    }
+    update_exercise_sync(ui, st, ms);
+}
+
+fn export_subtitles_dialog(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, ext: &str) {
+    let (base_name, content) = {
+        let st = state.borrow();
+        if st.sentences.is_empty() {
+            ui.set_status("无字幕数据".into());
+            return;
+        }
+        let base = st
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "subtitles".into());
+        (base, format_subtitles_content(&st.sentences, ext))
+    };
+    let filter_name = match ext {
+        "lrc" => "LRC 歌词 (*.lrc)",
+        "txt" => "TXT 纯文本 (*.txt)",
+        _ => "SRT 字幕 (*.srt)",
+    };
+    let Some(save_path) = rfd::FileDialog::new()
+        .set_file_name(format!("{base_name}.{ext}"))
+        .add_filter(filter_name, &[ext])
+        .save_file()
+    else {
+        return;
+    };
+    match std::fs::write(&save_path, content.as_bytes()) {
+        Ok(_) => ui.set_status(format!("已导出 {}", file_label(&save_path)).into()),
+        Err(e) => ui.set_status(format!("导出失败: {e}").into()),
+    }
+}
+
+fn format_subtitles_content(sentences: &[Sentence], ext: &str) -> String {
+    let mut out = String::new();
+    match ext {
+        "lrc" => {
+            for s in sentences {
+                out.push_str(&format!("{}{}\n", fmt_lrc_time(s.start_ms), s.text.trim()));
+            }
+        }
+        "txt" => {
+            for s in sentences {
+                out.push_str(&format!("{}\n", s.text.trim()));
+            }
+        }
+        _ => {
+            for (i, s) in sentences.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}\n{} --> {}\n{}\n\n",
+                    i + 1,
+                    fmt_srt_time(s.start_ms),
+                    fmt_srt_time(s.end_ms),
+                    s.text.trim()
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn handle_transcribe_done(
+    ui: Option<&MainWindow>,
+    st: &mut GuiState,
+    store: &Rc<RefCell<Store>>,
+    last_sentence: &Rc<Cell<usize>>,
+    path: PathBuf,
+    sentences: Vec<Sentence>,
+    chapters: Vec<Chapter>,
+) {
+    if st.path.as_ref() != Some(&path) {
+        return;
+    }
+    let Some(ui) = ui else { return };
+    ui.set_transcribe_progress(-1.0);
+    ui.set_has_subtitles(true);
+    last_sentence.set(usize::MAX);
+    if let Some(mid) = st.media_id {
+        let fp = crate::cli::asr_fingerprint().unwrap_or_default();
+        let model = crate::cli::asr_model_label();
+        let _ = store.borrow().save_sentences(mid, &sentences);
+        let _ = store.borrow().save_analysis(mid, &model, &fp, "");
+    }
+    refresh_media_list(ui, &store.borrow(), st);
+    let changed = st
+        .core
+        .as_ref()
+        .map(|c| c.chapters != chapters)
+        .unwrap_or(false);
+    let mut summary = format!("转写完成：{} 句", sentences.len());
+    if changed {
+        let fresh = canonical_chapters(&chapters);
+        let saved = save_and_reload_chapters(store, st.media_id, fresh);
+        if let Some(core) = st.core.as_mut() {
+            core.chapters = saved.clone();
+        }
+        let hidden = hidden_rows(&saved, &st.collapsed_materials);
+        let current = uncloak_current(&saved, &hidden, ui.get_current());
+        set_chapter_rows(ui, &saved, &st.collapsed_materials);
+        ui.set_current(current);
+        ui.set_has_chapters(!saved.is_empty());
+        summary = format!(
+            "转写完成：{} 句 · {}",
+            sentences.len(),
+            chapters_summary(&saved)
+        );
+    }
+    st.sentences = sentences;
+    ui.set_status(summary.into());
+}
+
+fn handle_analyze_done(
+    ui: Option<&MainWindow>,
+    st: &mut GuiState,
+    store: &Rc<RefCell<Store>>,
+    core: AnalysisCore,
+) {
+    if st.path.as_ref() != Some(&core.path) {
+        return;
+    }
+    let Some(ui) = ui else { return };
+    let fresh = canonical_chapters(&core.chapters);
+    let chapters = save_and_reload_chapters(store, st.media_id, fresh);
+    let hidden = hidden_rows(&chapters, &st.collapsed_materials);
+    let current = uncloak_current(&chapters, &hidden, ui.get_current());
+    let rows = chapter_rows_from_list(&chapters, &st.collapsed_materials);
+    let summary = chapters_summary(&chapters);
+    ui.set_chapter_total(chapters.len() as i32);
+    ui.set_chapters(ModelRc::new(VecModel::from(rows)));
+    ui.set_current(current);
+    ui.set_has_chapters(!chapters.is_empty());
+    ui.set_duration(core.info.duration_ms as f32);
+    ui.set_chime_info(summary.clone().into());
+    ui.set_status(format!("切分完成：{summary}").into());
+    if st.media_id.is_some() {
+        refresh_media_list(ui, &store.borrow(), st);
+    }
+    let idx = ui.get_current().max(0) as usize;
+    let range = chapters.get(idx).map(|c| (c.start_ms, c.end_ms));
+    st.core = Some(AnalysisCore {
+        path: core.path,
+        info: core.info,
+        structure: core.structure,
+        chimes: core.chimes,
+        chapters,
+    });
+    if let (Some(eng), Some((a, b))) = (st.engine.as_ref(), range) {
+        eng.set_loop(a, b, st.loop_count);
+        eng.set_stop_at(if st.auto_pause { b } else { 0 });
     }
 }
 
@@ -3434,285 +3527,5 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lime_core::ChapterLevel;
-
-    fn mat(seq: u32, ordinal: u32, start: u64, end: u64, title: &str) -> Chapter {
-        Chapter {
-            seq,
-            level: ChapterLevel::Material,
-            parent: None,
-            ordinal,
-            start_ms: start,
-            end_ms: end,
-            title: title.into(),
-            source: ChapterSource::Structure,
-            confidence: 0.9,
-            locked: false,
-        }
-    }
-
-    fn question(seq: u32, ordinal: u32, parent: usize, start: u64, end: u64) -> Chapter {
-        Chapter {
-            seq,
-            level: ChapterLevel::Question,
-            parent: Some(parent),
-            ordinal,
-            start_ms: start,
-            end_ms: end,
-            title: format!("第 {ordinal} 遍"),
-            source: ChapterSource::Structure,
-            confidence: 0.8,
-            locked: false,
-        }
-    }
-
-    /// 引言 + 材料 1（两道题），已过规范顺序
-    fn two_materials() -> Vec<Chapter> {
-        normalize_chapters(&[
-            mat(0, 1, 0, 60_000, "材料 1"),
-            question(1, 1, 0, 0, 20_000),
-            question(2, 2, 0, 20_000, 60_000),
-            mat(3, 2, 70_000, 130_000, "材料 2"),
-            question(4, 1, 3, 70_000, 130_000),
-        ])
-    }
-
-    #[test]
-    fn intro_is_collapsed_by_default_and_hides_its_questions() {
-        let chapters = two_materials();
-        assert_eq!(chapters[0].title, lime_core::INTRO_TITLE);
-
-        let collapsed = HashMap::new();
-        let rows = chapter_rows_from_list(&chapters, &collapsed);
-        let titles: Vec<String> = rows.iter().map(|r| r.title.to_string()).collect();
-        assert_eq!(titles, vec!["引言", "材料 1", "第 1 遍"]);
-        assert!(rows[0].collapsed, "引言默认折叠");
-        assert!(!rows[1].collapsed, "其余材料默认展开");
-        assert_eq!(
-            rows.iter().map(|r| r.chapter_index).collect::<Vec<_>>(),
-            vec![0, 3, 4],
-            "可见行必须回传规范章节下标"
-        );
-        assert_eq!(
-            hidden_rows(&chapters, &collapsed),
-            vec![false, true, true, false, false]
-        );
-    }
-
-    #[test]
-    fn expanding_intro_reveals_questions_and_nav_skips_hidden() {
-        let chapters = two_materials();
-        // 用户显式展开引言后不再折叠
-        let mut expanded = HashMap::new();
-        expanded.insert(chapters[0].seq, false);
-        assert_eq!(chapter_rows_from_list(&chapters, &expanded).len(), 5);
-
-        // 默认折叠时：上一题/下一题跳过被折叠材料的题
-        let hidden = hidden_rows(&chapters, &HashMap::new());
-        assert_eq!(step_visible(&chapters, &hidden, 0, 1), 3);
-        assert_eq!(step_visible(&chapters, &hidden, 3, -1), 0);
-        // 当前选中项若藏在折叠材料里，回退到其材料
-        assert_eq!(uncloak_current(&chapters, &hidden, 2), 0);
-        assert_eq!(uncloak_current(&chapters, &hidden, 4), 4);
-    }
-
-    #[test]
-    fn chapters_summary_counts_intro_separately() {
-        assert_eq!(chapters_summary(&two_materials()), "引言 + 1 材料 / 3 遍");
-        assert_eq!(chapters_summary(&[]), "0 材料 / 0 遍");
-    }
-
-    /// 字幕缓存指纹：老缓存（无指纹）必须失效；SQLite 连模型一起校验；
-    /// `.limed` 只比解码参数（换机器/换模型播放不失效）。
-    #[test]
-    fn stale_subtitle_cache_detection() {
-        let full = crate::cli::asr_fingerprint().unwrap();
-        let params = crate::cli::asr_params_fingerprint().unwrap();
-
-        // 无指纹 = `-mc -1` 时代的老缓存 → 失效
-        assert!(subtitle_cache_stale(None, true));
-        assert!(subtitle_cache_stale(Some(""), true));
-        assert!(subtitle_cache_stale(Some(""), false));
-
-        // 指纹一致 → 有效
-        assert!(!subtitle_cache_stale(Some(&full), true));
-        assert!(!subtitle_cache_stale(Some(&params), false));
-        // SQLite 缓存要连带校验模型：参数指纹不等于完整指纹
-        assert!(subtitle_cache_stale(Some(&params), true));
-
-        // 解码参数换代 → 失效
-        assert!(subtitle_cache_stale(
-            Some("asr-pipeline/1|ml=1|sow=1"),
-            true
-        ));
-        assert!(subtitle_cache_stale(
-            Some("asr-pipeline/1|ml=1|sow=1"),
-            false
-        ));
-    }
-
-    #[test]
-    fn test_exercise_modal_state_and_text_binding() {
-        let ui = MainWindow::new().unwrap();
-        ui.set_show_exercise_modal(true);
-        assert!(ui.get_show_exercise_modal());
-
-        // 1. 批量导入文本绑定测试
-        ui.set_exercise_import_text("Text 1\n1. Question\nA. Opt\n答案: A".into());
-        assert_eq!(
-            ui.get_exercise_import_text(),
-            "Text 1\n1. Question\nA. Opt\n答案: A"
-        );
-
-        // 2. 手动录入模式表单字段绑定测试
-        ui.set_exercise_modal_tab(1);
-        assert_eq!(ui.get_exercise_modal_tab(), 1);
-
-        ui.set_edit_q_mat_ordinal_text("2".into());
-        ui.set_edit_q_mat_title_text("Text 2".into());
-        ui.set_edit_q_num_text("5".into());
-        ui.set_edit_q_stem("What does the man want?".into());
-        ui.set_edit_q_opt_a("A cup of tea".into());
-        ui.set_edit_q_opt_b("A cup of coffee".into());
-        ui.set_edit_q_opt_c("A glass of water".into());
-        ui.set_edit_q_answer("B".into());
-        ui.set_edit_q_explanation("He asked for coffee.".into());
-
-        assert_eq!(ui.get_edit_q_mat_ordinal_text(), "2");
-        assert_eq!(ui.get_edit_q_mat_title_text(), "Text 2");
-        assert_eq!(ui.get_edit_q_num_text(), "5");
-        assert_eq!(ui.get_edit_q_stem(), "What does the man want?");
-        assert_eq!(ui.get_edit_q_opt_a(), "A cup of tea");
-        assert_eq!(ui.get_edit_q_opt_b(), "A cup of coffee");
-        assert_eq!(ui.get_edit_q_opt_c(), "A glass of water");
-        assert_eq!(ui.get_edit_q_answer(), "B");
-        assert_eq!(ui.get_edit_q_explanation(), "He asked for coffee.");
-
-        // 3. 测试 init_manual_exercise_modal 自动填充下一题题号及当前材料
-        let st = GuiState {
-            active_material_ordinal: 2,
-            exercises: vec![
-                MaterialExercise::new(
-                    1,
-                    "Text 1",
-                    vec![ExerciseQuestion::new(
-                        1,
-                        "Q1",
-                        vec!["A. 1".into(), "B. 2".into()],
-                    )],
-                ),
-                MaterialExercise::new(
-                    2,
-                    "Text 2",
-                    vec![ExerciseQuestion::new(
-                        2,
-                        "Q2",
-                        vec!["A. 3".into(), "B. 4".into()],
-                    )],
-                ),
-            ],
-            ..Default::default()
-        };
-
-        init_manual_exercise_modal(&ui, &st);
-        assert_eq!(ui.get_exercise_modal_tab(), 1);
-        assert!(!ui.get_edit_q_is_editing());
-        assert_eq!(ui.get_edit_q_mat_ordinal_text(), "2");
-        assert_eq!(ui.get_edit_q_mat_title_text(), "Text 2");
-        assert_eq!(ui.get_edit_q_num_text(), "3");
-        assert_eq!(ui.get_edit_q_stem(), "");
-        assert_eq!(ui.get_edit_q_opt_a(), "");
-        assert_eq!(ui.get_edit_q_opt_b(), "");
-    }
-
-    #[test]
-    fn test_exercise_pipeline_roundtrip() {
-        let text = r#"
-Text 1
-1. What is the woman doing?
-A. Driving a car.
-B. Walking in the park.
-C. Waiting for a bus.
-答案: C
-解析: 女士在车站。
-
-Text 2
-2. Where are the speakers?
-A. In a library.  B. In a school.
-Key: A
-
-3. When does the class start?
-A. At 8:00.  B. At 9:00.
-Key: B
-"#;
-        // 1. 解析
-        let exercises = lime_core::ExerciseParser::parse(text, 2);
-        assert_eq!(exercises.len(), 2);
-        assert_eq!(exercises[0].material_ordinal, 1);
-        assert_eq!(exercises[0].questions.len(), 1);
-        assert_eq!(exercises[0].questions[0].answer.as_deref(), Some("C"));
-        assert_eq!(exercises[1].material_ordinal, 2);
-        assert_eq!(exercises[1].questions.len(), 2);
-
-        // 2. 存入 SQLite 并回读
-        let store = Store::open_in_memory().unwrap();
-        let mid = store
-            .upsert_media("audio.mp3", 100, 100, 10000, 44100, 2)
-            .unwrap();
-        store.save_exercises(mid, &exercises).unwrap();
-        let loaded_from_db = store.load_exercises(mid).unwrap();
-        assert_eq!(loaded_from_db, exercises);
-
-        // 3. 打包进 LimedFile 编解码
-        let meta = LimedMeta {
-            audio_filename: "audio.mp3".into(),
-            duration_ms: 10000,
-            sample_rate: 44100,
-            channels: 2,
-            file_size: 100,
-            created_at: 0,
-            version: 1,
-            generator: "test".into(),
-            asr_fp: "".into(),
-        };
-        let limed = LimedFile::new(meta, vec![], vec![]).with_exercises(exercises);
-        let encoded = limed.encode().unwrap();
-        let decoded = LimedFile::decode(&encoded).unwrap();
-        assert_eq!(decoded.exercises.len(), 2);
-        assert_eq!(
-            decoded.exercises[0].questions[0].stem,
-            "What is the woman doing?"
-        );
-        assert_eq!(
-            decoded.exercises[0].questions[0].options[2],
-            "C. Waiting for a bus."
-        );
-        assert_eq!(
-            decoded.exercises[0].questions[0].answer.as_deref(),
-            Some("C")
-        );
-        assert!(decoded.exercises[0].questions[0]
-            .explanation
-            .as_ref()
-            .unwrap()
-            .contains("车站"));
-    }
-
-    #[test]
-    fn test_format_and_strip_option_prefix() {
-        assert_eq!(format_option('A', "In a hotel"), "A. In a hotel");
-        assert_eq!(format_option('A', "A. In a hotel"), "A. In a hotel");
-        assert_eq!(format_option('B', "B、At the station"), "B. At the station");
-        assert_eq!(format_option('C', "c: In the park"), "C. In the park");
-        assert_eq!(format_option('D', "D On a plane"), "D. On a plane");
-
-        assert_eq!(strip_option_prefix("A. In a hotel"), "In a hotel");
-        assert_eq!(strip_option_prefix("B、 At the station"), "At the station");
-        assert_eq!(strip_option_prefix("C: In the park"), "In the park");
-        assert_eq!(strip_option_prefix("D On a plane"), "On a plane");
-        assert_eq!(strip_option_prefix("Just content"), "Just content");
-        assert_eq!(strip_option_prefix(""), "");
-    }
-}
+#[path = "gui_tests.rs"]
+mod tests;

@@ -1,6 +1,7 @@
 export component TtsEngineCard inherits Rectangle {
     in property <bool> installed;
     in property <bool> ready;
+    in property <bool> vc-missing: false;
     in property <bool> has-subtitles;
     in property <string> status-text;
     in property <string> voice-label;
@@ -18,6 +19,7 @@ export component TtsEngineCard inherits Rectangle {
 
     callback cycle-voice();
     callback download();
+    callback open-vc-download();
     callback import-limeword();
     callback export-limeword();
 
@@ -77,7 +79,19 @@ export component TtsEngineCard inherits Rectangle {
                 }
             }
 
-            if !root.installed && !root.downloading : Rectangle {
+            if root.vc-missing && !root.downloading : Rectangle {
+                height: 24px;
+                border-radius: 6px;
+                background: vc-touch.has-hover ? root.dl-btn-hover-bg : root.dl-btn-bg;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text { text: "下载 VC++ 运行库"; font-size: 11px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                }
+                vc-touch := TouchArea { mouse-cursor: pointer; clicked => { root.open-vc-download(); } }
+            }
+
+            if !root.installed && !root.downloading && !root.vc-missing : Rectangle {
                 height: 24px;
                 border-radius: 6px;
                 background: dl-touch.has-hover ? root.dl-btn-hover-bg : root.dl-btn-bg;

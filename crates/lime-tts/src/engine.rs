@@ -9,25 +9,94 @@ use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::TensorRef;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+
+/// 检测系统是否具备运行 ONNX Runtime 所需的 Microsoft Visual C++ 2015-2022 运行库 (x64)。
+pub fn vc_runtime_available() -> bool {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+            fn FreeLibrary(h_lib_module: *mut std::ffi::c_void) -> i32;
+        }
+        for dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
+            let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: 传入 NUL 结尾的 UTF-16 DLL 名称，若加载成功立即释放句柄。
+            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if h.is_null() {
+                return false;
+            }
+            unsafe {
+                FreeLibrary(h);
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub fn vc_runtime_missing_message() -> String {
+    "缺少 Microsoft Visual C++ 2015-2022 运行库 (x64)，无法加载本地推理引擎 (ONNX Runtime)。请安装 vc_redist.x64.exe 后重试。".to_string()
+}
+
+pub fn is_vc_runtime_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("vc++")
+        || lower.contains("visual c++")
+        || lower.contains("vc_redist")
+        || lower.contains("vcruntime140")
+        || lower.contains("msvcp140")
+        || lower.contains("os error 126")
+        || lower.contains("os error 127")
+        || lower.contains("module could not be found")
+        || msg.contains("找不到指定的模块")
+        || msg.contains("找不到指定的程序")
+}
+
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_ENV_INIT: Mutex<()> = Mutex::new(());
 
 pub fn ensure_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
-    let res = ORT_ENV.get_or_init(|| {
-        if !dylib_path.is_file() {
-            return Err(format!(
-                "未找到 ONNX Runtime 动态库: {}",
-                dylib_path.display()
-            ));
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let _guard = ORT_ENV_INIT
+        .lock()
+        .map_err(|e| Error::Tts(format!("初始化 ONNX Runtime 锁失败: {e}")))?;
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    if !dylib_path.is_file() {
+        return Err(Error::Tts(format!(
+            "未找到 ONNX Runtime 动态库: {}",
+            dylib_path.display()
+        )));
+    }
+    if !vc_runtime_available() {
+        return Err(Error::Tts(vc_runtime_missing_message()));
+    }
+    let builder = ort::init_from(dylib_path).map_err(|e| {
+        let msg = e.to_string();
+        if is_vc_runtime_error(&msg) {
+            Error::Tts(vc_runtime_missing_message())
+        } else {
+            Error::Tts(format!("加载 ONNX Runtime 失败: {msg}"))
         }
-        let builder =
-            ort::init_from(dylib_path).map_err(|e| format!("加载 ONNX Runtime 失败: {e}"))?;
-        builder
-            .build()
-            .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))
-    });
-    res.as_ref().map_err(|e| Error::Tts(e.clone()))
+    })?;
+    let env = builder.build().map_err(|e| {
+        let msg = e.to_string();
+        if is_vc_runtime_error(&msg) {
+            Error::Tts(vc_runtime_missing_message())
+        } else {
+            Error::Tts(format!("初始化 ONNX Runtime 环境失败: {msg}"))
+        }
+    })?;
+    Ok(ORT_ENV.get_or_init(|| env))
 }
 
 pub struct KokoroEngine {
@@ -180,5 +249,28 @@ mod tests {
         assert!(trimmed.len() < sig.len());
         assert!(trimmed.len() >= 2400);
         assert!(trimmed[0].abs() < 0.01);
+    }
+
+    #[test]
+    fn ensure_ort_env_does_not_cache_missing_dylib_error() {
+        let p1 = Path::new("/nonexistent/limelisten_test_ort_1.so");
+        let p2 = Path::new("/nonexistent/limelisten_test_ort_2.so");
+        let e1 = ensure_ort_env(p1).expect_err("first missing path should fail");
+        let e2 =
+            ensure_ort_env(p2).expect_err("second missing path should retry and reflect new path");
+        assert!(e1.to_string().contains("limelisten_test_ort_1"));
+        assert!(e2.to_string().contains("limelisten_test_ort_2"));
+    }
+
+    #[test]
+    fn vc_runtime_error_detection_matches_missing_module_errors() {
+        assert!(is_vc_runtime_error(
+            "LoadLibrary failed (os error 126): The specified module could not be found."
+        ));
+        assert!(is_vc_runtime_error(
+            "加载 ONNX Runtime 失败: 找不到指定的模块。"
+        ));
+        assert!(is_vc_runtime_error(&vc_runtime_missing_message()));
+        assert!(!is_vc_runtime_error("句子中不包含可朗读的英文内容"));
     }
 }

@@ -39,6 +39,16 @@ impl TtsController {
             ui.set_show_bench_modal(true);
             return;
         }
+        if paths::tts_installed()
+            && !lime_tts::vc_runtime_available()
+            && paths::find_limeword_packs().is_empty()
+        {
+            ui.set_status(lime_tts::vc_runtime_missing_message().into());
+            refresh_tts_ui(ui);
+            ui.set_show_bench_modal(true);
+            crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
+            return;
+        }
         let clean = lime_tts::g2p::normalize_word(raw_word);
         let voice_id = ui.get_tts_voice().to_string();
         let voice_id = if voice_id.is_empty() {
@@ -206,10 +216,20 @@ fn push_dl_status(ui_weak: &slint::Weak<MainWindow>, msg: String) {
 
 pub fn refresh_tts_ui(ui: &MainWindow) {
     let installed = paths::tts_installed();
+    let vc_ok = lime_tts::vc_runtime_available();
+    let vc_missing = installed && !vc_ok;
     let pack_count = paths::find_limeword_packs().len();
-    ui.set_tts_installed(installed);
-    ui.set_tts_ready(installed || pack_count > 0);
-    if installed && pack_count > 0 {
+    ui.set_tts_vc_missing(vc_missing);
+    ui.set_tts_installed(installed && vc_ok);
+    ui.set_tts_ready((installed && vc_ok) || pack_count > 0);
+    if vc_missing {
+        let msg = if pack_count > 0 {
+            format!("缺少 VC++ 运行库 (x64) · 仅 {pack_count} 个离线词库可用，实时朗读需安装 VC_redist.x64")
+        } else {
+            "缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64".to_string()
+        };
+        ui.set_tts_status(msg.into());
+    } else if installed && pack_count > 0 {
         ui.set_tts_status(format!("Kokoro-82M + {pack_count} 个离线 .limeword 词库就绪").into());
     } else if installed {
         ui.set_tts_status("Kokoro-82M (本地 ONNX) 已就绪".into());

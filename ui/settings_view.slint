@@ -13,6 +13,7 @@ export component SettingsPage inherits Rectangle {
     in property <[WhisperBuildRow]> whisper-builds: [];
     in property <bool> tts-installed: false;
     in property <bool> tts-ready: false;
+    in property <bool> tts-vc-missing: false;
     in property <bool> has-subtitles: false;
     in property <string> tts-status: "";
     in property <string> tts-voice-label: "";
@@ -319,17 +320,18 @@ export component SettingsPage inherits Rectangle {
                     spacing: 14px;
 
                     TtsEngineCard {
-                        installed: root.tts-installed; ready: root.tts-ready; has-subtitles: root.has-subtitles; status-text: root.tts-status; voice-label: root.tts-voice-label;
+                        installed: root.tts-installed; ready: root.tts-ready; vc-missing: root.tts-vc-missing; has-subtitles: root.has-subtitles; status-text: root.tts-status; voice-label: root.tts-voice-label;
                         downloading: root.tts-downloading; download-status: root.tts-download-status;
-                        card-bg: root.tts-ready ? Theme.success-soft : Theme.warning-soft;
-                        card-border: root.tts-ready ? Theme.success-border : Theme.warning-border;
+                        card-bg: (root.tts-ready && !root.tts-vc-missing) ? Theme.success-soft : Theme.warning-soft;
+                        card-border: (root.tts-ready && !root.tts-vc-missing) ? Theme.success-border : Theme.warning-border;
                         title-color: Theme.text-title;
-                        status-color: root.tts-ready ? Theme.success-text : Theme.warning-text;
+                        status-color: (root.tts-ready && !root.tts-vc-missing) ? Theme.success-text : Theme.warning-text;
                         voice-hover-bg: Theme.success-soft;
                         dl-prog-bg: Theme.info-soft; dl-prog-text: Theme.info-text;
                         dl-btn-bg: Theme.warning; dl-btn-hover-bg: Theme.warning-text;
                         cycle-voice => { root.cycle-tts-voice(); }
                         download => { root.download-tts(); }
+                        open-vc-download => { root.open-url("https://aka.ms/vs/17/release/vc_redist.x64.exe"); }
                         import-limeword => { root.import-limeword(); }
                         export-limeword => { root.export-limeword(); }
                     }
