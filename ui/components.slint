@@ -16,6 +16,7 @@ export component RiIcon inherits Text {
 
 export component RiButton inherits Rectangle {
     in property <string> icon: "";
+    in property <string> trailing-icon: "";
     in property <string> text: "";
     in property <color> icon-color: root.primary ? #ffffff : Theme.text-secondary;
     in property <length> icon-size: 15px;
@@ -56,6 +57,13 @@ export component RiButton inherits Rectangle {
             color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : (root.active ? Theme.primary-text : Theme.text-main));
             font-size: 12px;
             font-weight: (root.primary || root.active) ? 600 : 500;
+            vertical-alignment: center;
+        }
+        if root.trailing-icon != "" : Text {
+            font-family: "remixicon";
+            text: root.trailing-icon;
+            color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : (root.active ? Theme.primary-text : root.icon-color));
+            font-size: root.icon-size;
             vertical-alignment: center;
         }
     }

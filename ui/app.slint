@@ -474,7 +474,8 @@ export component MainWindow inherits Window {
                     }
                     RiButton {
                         icon: Ri.save;
-                        text: "保存 / 导出 ▾";
+                        text: "保存 / 导出";
+                        trailing-icon: Ri.arrow-down-s;
                         active: root.show-export-menu;
                         btn-height: 32px;
                         clicked => { root.show-export-menu = !root.show-export-menu; }
@@ -782,7 +783,8 @@ export component MainWindow inherits Window {
                                 Rectangle { horizontal-stretch: 1; }
                                 RiButton {
                                     icon: Ri.volume; icon-size: 14px;
-                                    text: root.word-read-mode ? "单词带读 ✓" : "单词带读";
+                                    text: "单词带读";
+                                    trailing-icon: root.word-read-mode ? Ri.check : "";
                                     active: root.word-read-mode;
                                     btn-height: 28px;
                                     clicked => { root.toggle-word-read(); }
