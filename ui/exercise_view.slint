@@ -26,7 +26,7 @@ component QuestionCard inherits Rectangle {
         (root.pres-density == 1 ? (root.tall-screen ? 16px : 14px) :
         (root.tall-screen ? 14px : 13px))) : 13px;
     property <length> opt-spacing: root.presentation-mode ? (root.pres-density == 0 ? 8px : (root.pres-density == 1 ? 5px : 4px)) : 8px;
-    property <length> opt-vpad: root.presentation-mode ? (root.pres-density == 0 ? 6px : (root.pres-density == 1 ? 4px : 3px)) : 6px;
+    property <length> opt-vpad: root.presentation-mode ? (root.pres-density == 0 ? 6px : (root.pres-density == 1 ? 4px : 3px)) : 8px;
     property <length> opt-hpad: root.presentation-mode ? (root.pres-density == 2 ? 9px : 11px) : 12px;
     property <length> expl-font: root.presentation-mode ? (root.pres-density == 0 ? 15px : (root.pres-density == 1 ? 13px : 12px)) : 12px;
     property <length> expl-pad: root.presentation-mode ? (root.pres-density == 0 ? 9px : 6px) : 10px;
@@ -43,7 +43,7 @@ component QuestionCard inherits Rectangle {
         spacing: root.card-spacing;
         HorizontalLayout {
             spacing: 8px;
-            alignment: center;
+            cross-axis-alignment: center;
             Text {
                 text: "第 " + root.q.num + " 题";
                 font-size: root.num-font;
@@ -85,7 +85,6 @@ component QuestionCard inherits Rectangle {
         VerticalLayout {
             spacing: root.opt-spacing;
             for opt in root.q.options : Rectangle {
-                min-height: root.presentation-mode ? 0px : 36px;
                 border-radius: 8px; border-width: 1px;
                 background: !root.submitted ?
                     (!root.presentation-mode && opt.key == root.q.selected-opt ? Theme.primary-soft : (!root.presentation-mode && opt-touch.has-hover ? Theme.bg-subtle : Theme.bg-card)) :
@@ -97,7 +96,7 @@ component QuestionCard inherits Rectangle {
                 HorizontalLayout {
                     padding-left: root.opt-hpad; padding-right: root.opt-hpad;
                     padding-top: root.opt-vpad; padding-bottom: root.opt-vpad;
-                    spacing: 10px; alignment: center;
+                    spacing: 10px; cross-axis-alignment: center;
                     if !root.presentation-mode : Rectangle {
                         width: 16px; height: 16px; border-radius: 8px; border-width: 1.5px;
                         border-color: !root.submitted ?
@@ -348,10 +347,11 @@ export component ExerciseView inherits Rectangle {
                     spacing: root.pres-gap;
                     // 第 1 列
                     VerticalLayout {
+                        preferred-width: 0px;
                         horizontal-stretch: 1;
                         alignment: start;
                         spacing: 0px;
-                        for q[idx] in root.questions : Rectangle {
+                        for q[idx] in root.questions : VerticalLayout {
                             if Math.mod(idx, root.pres-cols) == 0 : VerticalLayout {
                                 padding-bottom: root.pres-gap;
                                 QuestionCard {
@@ -371,10 +371,11 @@ export component ExerciseView inherits Rectangle {
                     }
                     // 第 2 列
                     if root.pres-cols >= 2 : VerticalLayout {
+                        preferred-width: 0px;
                         horizontal-stretch: 1;
                         alignment: start;
                         spacing: 0px;
-                        for q[idx] in root.questions : Rectangle {
+                        for q[idx] in root.questions : VerticalLayout {
                             if Math.mod(idx, root.pres-cols) == 1 : VerticalLayout {
                                 padding-bottom: root.pres-gap;
                                 QuestionCard {
@@ -394,10 +395,11 @@ export component ExerciseView inherits Rectangle {
                     }
                     // 第 3 列
                     if root.pres-cols >= 3 : VerticalLayout {
+                        preferred-width: 0px;
                         horizontal-stretch: 1;
                         alignment: start;
                         spacing: 0px;
-                        for q[idx] in root.questions : Rectangle {
+                        for q[idx] in root.questions : VerticalLayout {
                             if Math.mod(idx, root.pres-cols) == 2 : VerticalLayout {
                                 padding-bottom: root.pres-gap;
                                 QuestionCard {
