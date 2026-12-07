@@ -134,6 +134,7 @@ struct GuiState {
     /// whisper-cli 可用性检查缓存（路径 + mtime + 结果），避免下载进度回调反复起子进程
     whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
     ocr_papers: Vec<(String, String)>,
+    transcribe_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for GuiState {
@@ -168,6 +169,7 @@ impl Default for GuiState {
             progress_saver: None,
             whisper_check: None,
             ocr_papers: Vec::new(),
+            transcribe_cancel: None,
         }
     }
 }
@@ -876,70 +878,15 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         });
     }
 
-    // ---------------- 转写字幕 ----------------
+    // ---------------- 转写字幕（转写中可再次点击取消） ----------------
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let tx = tx.clone();
         ui.on_transcribe(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let payload = {
-                let st = state.borrow();
-                match st.core.as_ref() {
-                    None => None,
-                    Some(c) => Some((
-                        AnalysisCore {
-                            path: c.path.clone(),
-                            info: c.info,
-                            structure: c.structure.clone(),
-                            chimes: c.chimes.clone(),
-                            chapters: c.chapters.clone(),
-                        },
-                        st.busy.clone(),
-                    )),
-                }
-            };
-            let Some((core, busy)) = payload else {
-                ui.set_status("请先切分音频".into());
-                return;
-            };
-            if busy.swap(true, Ordering::SeqCst) {
-                ui.set_status("处理中…".into());
-                return;
+            if let Some(ui) = ui_weak.upgrade() {
+                handle_transcribe_click(&ui, &mut state.borrow_mut(), &tx);
             }
-            ui.set_transcribe_progress(0.0);
-            let tx2 = tx.clone();
-            std::thread::spawn(move || {
-                // 长任务：降优先级，别把 UI / 音频回调抢卡
-                lime_asr::set_current_thread_below_normal();
-                // 不再重新解码：16 kHz 转写输入已在切分阶段落缓存
-                // （见 `analyze_and_export_wav`）；缺失时 transcribe 会自己流式生成。
-                let r = transcribe(&core, |m, p| {
-                    let _ = tx2.send(Msg::Status(m.to_string()));
-                    let _ = tx2.send(Msg::TranscribeProgress(p));
-                });
-                match r {
-                    Ok(t) => {
-                        // 语义兜底：同一材料被朗读两遍时，把后一遍并回前一份材料
-                        let rep = lime_analyze::merge_repeated_materials_with(
-                            &core.chapters,
-                            &t.sentences,
-                            &lime_analyze::RepeatParams::default(),
-                        );
-                        let mut sents = t.sentences;
-                        assign_sentences_to_chapters(&mut sents, &rep.chapters);
-                        let _ = tx2.send(Msg::TranscribeDone {
-                            path: core.path.clone(),
-                            sentences: sents,
-                            chapters: rep.chapters,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx2.send(Msg::Error(format!("转写失败: {e}")));
-                    }
-                }
-                busy.store(false, Ordering::SeqCst);
-            });
         });
     }
 
@@ -1061,19 +1008,9 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let cb = move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let st = state.borrow();
-            let Some(core) = st.core.as_ref() else { return };
-            if core.chapters.is_empty() {
-                return;
+            if let Some(ui) = ui_weak.upgrade() {
+                step_chapter(&ui, &mut state.borrow_mut(), dir);
             }
-            let hidden = hidden_rows(&core.chapters, &st.collapsed_materials);
-            let next = step_visible(&core.chapters, &hidden, ui.get_current(), dir);
-            let Some((a, b)) = st.range(next.max(0) as usize) else {
-                return;
-            };
-            ui.set_current(next);
-            apply_range(&st, &ui, a, b);
         };
         if cb_name == "prev" {
             ui.on_prev_chapter(cb);
@@ -2001,6 +1938,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                         Msg::Status(s) => ui.set_status(s.into()),
                         Msg::TranscribeProgress(p) => ui.set_transcribe_progress(p),
                         Msg::Error(e) => {
+                            state.borrow_mut().transcribe_cancel = None;
                             ui.set_transcribe_progress(-1.0);
                             ui.set_status(e.into());
                         }
@@ -2120,7 +2058,18 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                                     ui.set_exercise_import_error(
                                         format!("读取 {file_name} 失败：{e}").into(),
                                     );
-                                    ui.set_status("Word 文档读取失败".into());
+                                    let is_pdf = file_name.to_ascii_lowercase().ends_with(".pdf");
+                                    ui.set_status(
+                                        if is_pdf {
+                                            "PDF 文档读取失败"
+                                        } else {
+                                            "Word 文档读取失败"
+                                        }
+                                        .into(),
+                                    );
+                                    if lime_tts::is_vc_runtime_error(&e) {
+                                        crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
+                                    }
                                 }
                             }
                         }
@@ -3360,6 +3309,111 @@ fn format_subtitles_content(sentences: &[Sentence], ext: &str) -> String {
     out
 }
 
+fn step_chapter(ui: &MainWindow, st: &mut GuiState, dir: i32) {
+    let Some(core) = st.core.as_ref() else { return };
+    if core.chapters.is_empty() {
+        return;
+    }
+    let hidden = hidden_rows(&core.chapters, &st.collapsed_materials);
+    let next = step_visible(&core.chapters, &hidden, ui.get_current(), dir);
+    let Some((a, b)) = st.range(next.max(0) as usize) else {
+        return;
+    };
+    st.manual_exercise_sync_mat = None;
+    ui.set_current(next);
+    if st.engine.is_none() {
+        if let Some(path) = st.path.as_ref() {
+            match Engine::new_at(path, a) {
+                Ok(eng) => {
+                    eng.set_speed(st.speed);
+                    eng.set_loop(a, b, st.loop_count);
+                    eng.set_stop_at(if st.auto_pause { b } else { 0 });
+                    eng.play();
+                    st.engine = Some(eng);
+                    ui.set_playing(true);
+                }
+                Err(e) => ui.set_status(format!("播放失败: {e}").into()),
+            }
+        }
+        ui.set_position(a as f32);
+    } else {
+        apply_range(st, ui, a, b);
+    }
+    update_exercise_sync(ui, st, a);
+}
+
+fn handle_transcribe_click(ui: &MainWindow, st: &mut GuiState, tx: &Sender<Msg>) {
+    if let Some(cancel) = st.transcribe_cancel.as_ref() {
+        cancel.store(true, Ordering::SeqCst);
+        ui.set_status("正在取消转写…".into());
+        return;
+    }
+    let Some(c) = st.core.as_ref() else {
+        ui.set_status("请先切分音频".into());
+        return;
+    };
+    if paths::find_whisper_exe().is_none() {
+        ui.set_status("请先下载 whisper-cli 转写引擎".into());
+        ui.set_settings_tab(0);
+        ui.set_show_bench_modal(true);
+        return;
+    }
+    if paths::default_model().is_none() {
+        ui.set_status("请先下载 Whisper 语音模型".into());
+        ui.set_settings_tab(1);
+        ui.set_show_bench_modal(true);
+        return;
+    }
+    let busy = st.busy.clone();
+    if busy.swap(true, Ordering::SeqCst) {
+        ui.set_status("处理中…".into());
+        return;
+    }
+    let core = AnalysisCore {
+        path: c.path.clone(),
+        info: c.info,
+        structure: c.structure.clone(),
+        chimes: c.chimes.clone(),
+        chapters: c.chapters.clone(),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.transcribe_cancel = Some(cancel.clone());
+    ui.set_transcribe_progress(0.0);
+    let tx2 = tx.clone();
+    std::thread::spawn(move || {
+        lime_asr::set_current_thread_below_normal();
+        let r = transcribe(&core, cancel.clone(), |m, p| {
+            let _ = tx2.send(Msg::Status(m.to_string()));
+            let _ = tx2.send(Msg::TranscribeProgress(p));
+        });
+        match r {
+            Ok(t) => {
+                let rep = lime_analyze::merge_repeated_materials_with(
+                    &core.chapters,
+                    &t.sentences,
+                    &lime_analyze::RepeatParams::default(),
+                );
+                let mut sents = t.sentences;
+                assign_sentences_to_chapters(&mut sents, &rep.chapters);
+                let _ = tx2.send(Msg::TranscribeDone {
+                    path: core.path.clone(),
+                    sentences: sents,
+                    chapters: rep.chapters,
+                });
+            }
+            Err(e) => {
+                let msg = if cancel.load(Ordering::SeqCst) {
+                    "已取消转写".to_string()
+                } else {
+                    format!("转写失败: {e}")
+                };
+                let _ = tx2.send(Msg::Error(msg));
+            }
+        }
+        busy.store(false, Ordering::SeqCst);
+    });
+}
+
 fn handle_transcribe_done(
     ui: Option<&MainWindow>,
     st: &mut GuiState,
@@ -3372,6 +3426,7 @@ fn handle_transcribe_done(
     if st.path.as_ref() != Some(&path) {
         return;
     }
+    st.transcribe_cancel = None;
     let Some(ui) = ui else { return };
     ui.set_transcribe_progress(-1.0);
     ui.set_has_subtitles(true);

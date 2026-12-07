@@ -187,13 +187,34 @@ fn ensure_tts_for_current_mode(ui: &MainWindow) -> bool {
     if ui.get_wr_sentence_mode() {
         if !paths::tts_installed() {
             ui.set_status("长段文本带读需要下载 Kokoro-82M 本地推理引擎".into());
+            ui.set_settings_tab(2);
             ui.set_show_bench_modal(true);
+            return false;
+        }
+        if !lime_tts::vc_runtime_available() {
+            ui.set_status(lime_tts::vc_runtime_missing_message().into());
+            crate::tts::refresh_tts_ui(ui);
+            ui.set_settings_tab(2);
+            ui.set_show_bench_modal(true);
+            crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
             return false;
         }
         return true;
     }
+    if paths::tts_installed()
+        && !lime_tts::vc_runtime_available()
+        && paths::find_limeword_packs().is_empty()
+    {
+        ui.set_status(lime_tts::vc_runtime_missing_message().into());
+        crate::tts::refresh_tts_ui(ui);
+        ui.set_settings_tab(2);
+        ui.set_show_bench_modal(true);
+        crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
+        return false;
+    }
     if !paths::tts_ready() {
         ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
+        ui.set_settings_tab(2);
         ui.set_show_bench_modal(true);
         return false;
     }

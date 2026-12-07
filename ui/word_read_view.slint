@@ -10,6 +10,7 @@ export component WordReadView inherits Rectangle {
     in property <bool> is-paused: false;
     in property <string> live-status: "";
     in property <bool> tts-ready: false;
+    in property <bool> tts-vc-missing: false;
     in property <string> tts-voice-label: "";
     in property <bool> has-subtitles: false;
 
@@ -111,7 +112,7 @@ export component WordReadView inherits Rectangle {
             }
             if !root.tts-ready : RiButton {
                 icon: Ri.download;
-                text: "下载带读引擎";
+                text: root.tts-vc-missing ? "安装 VC++ 运行库" : "下载带读引擎";
                 primary: true;
                 btn-height: 28px;
                 clicked => { root.open-tts-settings(); }

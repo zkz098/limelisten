@@ -257,7 +257,46 @@ pub fn set_presentation_mode(ui: &MainWindow, enabled: bool) {
     ui.window().set_fullscreen(enabled);
 }
 
-/// 处理 winit 窗口事件：跨屏缩放自适应、窗口尺寸响应式标志同步及演示模式 Esc 退出。
+fn should_handle_playback_shortcut(ui: &MainWindow) -> bool {
+    !ui.get_show_bench_modal()
+        && !ui.get_show_about_modal()
+        && !ui.get_show_exercise_modal()
+        && ui.get_main_tab() != 3
+}
+
+fn handle_keyboard_shortcut(ui_weak: &slint::Weak<MainWindow>, key: winit::keyboard::NamedKey) {
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        if key == winit::keyboard::NamedKey::Escape && ui.get_exercise_presentation_mode() {
+            set_presentation_mode(&ui, false);
+            return;
+        }
+        if !should_handle_playback_shortcut(&ui) {
+            return;
+        }
+        match key {
+            winit::keyboard::NamedKey::Space => ui.invoke_play_pause(),
+            winit::keyboard::NamedKey::ArrowLeft => {
+                if ui.get_exercise_presentation_mode() {
+                    ui.invoke_step_exercise_material(-1);
+                } else {
+                    ui.invoke_prev_chapter();
+                }
+            }
+            winit::keyboard::NamedKey::ArrowRight => {
+                if ui.get_exercise_presentation_mode() {
+                    ui.invoke_step_exercise_material(1);
+                } else {
+                    ui.invoke_next_chapter();
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// 处理 winit 窗口事件：跨屏缩放自适应、窗口尺寸响应式标志同步及播放/演示快捷键。
 fn handle_winit_window_event(
     ui_weak: &slint::Weak<MainWindow>,
     win: &slint::Window,
@@ -286,18 +325,11 @@ fn handle_winit_window_event(
             }
         }
         winit::event::WindowEvent::KeyboardInput { event, .. }
-            if event.state == winit::event::ElementState::Pressed
-                && event.logical_key
-                    == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+            if event.state == winit::event::ElementState::Pressed && !event.repeat =>
         {
-            let ui_weak = ui_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui_weak.upgrade() {
-                    if ui.get_exercise_presentation_mode() {
-                        set_presentation_mode(&ui, false);
-                    }
-                }
-            });
+            if let winit::keyboard::Key::Named(key) = event.logical_key {
+                handle_keyboard_shortcut(ui_weak, key);
+            }
         }
         _ => {}
     }

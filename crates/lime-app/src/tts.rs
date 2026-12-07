@@ -36,6 +36,7 @@ impl TtsController {
         }
         if !paths::tts_ready() {
             ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
+            ui.set_settings_tab(2);
             ui.set_show_bench_modal(true);
             return;
         }
@@ -45,6 +46,7 @@ impl TtsController {
         {
             ui.set_status(lime_tts::vc_runtime_missing_message().into());
             refresh_tts_ui(ui);
+            ui.set_settings_tab(2);
             ui.set_show_bench_modal(true);
             crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
             return;

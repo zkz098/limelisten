@@ -60,6 +60,7 @@ export component MainWindow inherits Window {
 
     // ---- 测速与模型模态框 ----
     in-out property <bool> show-bench-modal: false;
+    in-out property <int> settings-tab: 0;
     in-out property <[ModelBenchmarkRow]> bench-models: [];
     in-out property <bool> is-benchmarking: false;
     in-out property <string> bench-summary: "";
@@ -374,6 +375,7 @@ export component MainWindow inherits Window {
             // ---------------- Argon 标签页化系统设置页面 ----------------
             if !root.exercise-presentation-mode && root.show-bench-modal : SettingsPage {
                 vertical-stretch: 1;
+                active-tab <=> root.settings-tab;
                 bench-models: root.bench-models;
                 is-benchmarking: root.is-benchmarking;
                 bench-summary: root.bench-summary;
@@ -465,7 +467,7 @@ export component MainWindow inherits Window {
                     }
                     RiButton {
                         icon: Ri.captions;
-                        text: root.transcribe-progress >= 0 ? "转写中 " + round(root.transcribe-progress * 100) + "%" : "转写字幕";
+                        text: root.transcribe-progress >= 0 ? "取消转写 " + round(root.transcribe-progress * 100) + "%" : "转写字幕";
                         primary: root.transcribe-progress >= 0;
                         btn-height: 32px;
                         clicked => { root.transcribe(); }
@@ -868,6 +870,7 @@ export component MainWindow inherits Window {
                                 is-paused: root.wr-is-paused;
                                 live-status: root.wr-live-status;
                                 tts-ready: root.tts-ready;
+                                tts-vc-missing: root.tts-vc-missing;
                                 tts-voice-label: root.tts-voice-label;
                                 has-subtitles: root.has-subtitles;
                                 preset-id: root.wr-preset-id;
@@ -894,7 +897,7 @@ export component MainWindow inherits Window {
                                 next-word => { root.wr-next-word(); }
                                 jump-to-word(idx) => { root.wr-jump-to-word(idx); }
                                 cycle-voice => { root.cycle-tts-voice(); }
-                                open-tts-settings => { root.open-bench-modal(); }
+                                open-tts-settings => { root.settings-tab = 2; root.open-bench-modal(); }
                                 step-speed(d) => { root.wr-step-speed(d); }
                                 cycle-repeat => { root.wr-cycle-repeat(); }
                                 toggle-smart-pause => { root.wr-toggle-smart-pause(); }
