@@ -3,7 +3,7 @@
 use crate::tts::TtsController;
 use crate::tts_session::WordReadConfig;
 use crate::{paths, word_presets, MainWindow, WordListEntry};
-use lime_tts::DEFAULT_VOICE_ID;
+use lime_tts::POCKET_DEFAULT_VOICE_ID;
 use slint::{ComponentHandle as _, Model as _, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -191,7 +191,10 @@ pub fn parse_sentence_list(raw: &str) -> Vec<ParsedWord> {
 fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
     let voice_id = ui.get_tts_voice().to_string();
     let voice_id = if voice_id.is_empty() {
-        DEFAULT_VOICE_ID.to_string()
+        paths::active_tts_engine()
+            .map(lime_tts::default_voice_for)
+            .unwrap_or(POCKET_DEFAULT_VOICE_ID)
+            .to_string()
     } else {
         voice_id
     };
@@ -230,7 +233,7 @@ fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
 fn ensure_tts_for_current_mode(ui: &MainWindow) -> bool {
     if ui.get_wr_sentence_mode() {
         if !paths::tts_installed() {
-            ui.set_status("长段文本带读需要下载 Kokoro-82M 本地推理引擎".into());
+            ui.set_status("长段文本带读需要下载本地带读引擎".into());
             ui.set_settings_tab(2);
             ui.set_show_bench_modal(true);
             return false;

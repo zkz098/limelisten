@@ -2,9 +2,14 @@
 
 use std::path::Path;
 
+/// 根据预期字节数计算最小有效文件大小（兼容 KB 级配置与百 MB 级模型）。
+pub(crate) fn min_valid_download_bytes(expected_bytes: u64) -> u64 {
+    (expected_bytes / 4).clamp(128, 1024 * 1024)
+}
+
 /// 用系统自带的 curl 下载单个 URL 到 `dest`，期间按 `expected_bytes` 回报进度。
 ///
-/// 成功时 `dest` 已是一个至少 1 MB 的完整文件；失败不清场，由调用方决定删除或重试。
+/// 成功时 `dest` 已是一个满足最小体积校验的完整文件；失败不清场，由调用方决定删除或重试。
 pub fn curl_download(
     url: &str,
     dest: &Path,
@@ -43,7 +48,7 @@ pub fn curl_download(
                     return Err(format!("curl 退出代码 {:?}", status.code()));
                 }
                 let len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-                return if len >= 1024 * 1024 {
+                return if len >= min_valid_download_bytes(expected_bytes) {
                     Ok(())
                 } else {
                     Err("下载文件异常 (体积过小)".into())
@@ -68,5 +73,18 @@ pub fn curl_download(
             }
             Err(e) => return Err(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_valid_download_bytes;
+
+    #[test]
+    fn min_valid_bytes_scales_for_small_and_large_files() {
+        assert_eq!(min_valid_download_bytes(24_381), 6_095);
+        assert_eq!(min_valid_download_bytes(245_020), 61_255);
+        assert_eq!(min_valid_download_bytes(76_341_079), 1_048_576);
+        assert_eq!(min_valid_download_bytes(100), 128);
     }
 }

@@ -205,7 +205,7 @@ fn prepare_prompt(raw: &str) -> String {
 }
 
 /// 裁剪首尾多余静音（保留 25ms 缓冲并做 5ms 淡入淡出避免爆音）。
-fn trim_silence(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+pub(crate) fn trim_silence(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }

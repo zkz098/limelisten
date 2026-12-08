@@ -455,8 +455,67 @@ pub fn find_tts_voices() -> Option<PathBuf> {
     None
 }
 
-pub fn tts_installed() -> bool {
+/// Pocket TTS 英文模型包目录：`<产品根>/models/tts/pocket`
+pub fn pocket_models_dir() -> PathBuf {
+    let d = product_root().join("models").join("tts").join("pocket");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn is_valid_pocket_bundle(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_meta = dir.join("bundle.json").is_file() && dir.join("tokenizer.json").is_file();
+    let has_text = dir.join("text_conditioner.onnx").is_file()
+        || dir.join("text_conditioner_int8.onnx").is_file();
+    let has_main =
+        dir.join("flow_lm_main_int8.onnx").is_file() || dir.join("flow_lm_main.onnx").is_file();
+    let has_flow =
+        dir.join("flow_lm_flow_int8.onnx").is_file() || dir.join("flow_lm_flow.onnx").is_file();
+    let has_dec =
+        dir.join("mimi_decoder.onnx").is_file() || dir.join("mimi_decoder_int8.onnx").is_file();
+    let has_voice = std::fs::read_dir(dir.join("voices"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        });
+    has_meta && has_text && has_main && has_flow && has_dec && has_voice
+}
+
+pub fn find_pocket_bundle_dir() -> Option<PathBuf> {
+    candidates("models/tts/pocket")
+        .into_iter()
+        .find(|dir| is_valid_pocket_bundle(dir))
+}
+
+pub fn pocket_installed() -> bool {
+    find_onnxruntime_dylib().is_some() && find_pocket_bundle_dir().is_some()
+}
+
+pub fn kokoro_installed() -> bool {
     find_onnxruntime_dylib().is_some() && find_tts_model().is_some() && find_tts_voices().is_some()
+}
+
+pub fn tts_installed() -> bool {
+    pocket_installed() || kokoro_installed()
+}
+
+pub fn active_tts_engine() -> Option<lime_tts::TtsEngineKind> {
+    if pocket_installed() {
+        Some(lime_tts::TtsEngineKind::Pocket)
+    } else if kokoro_installed() {
+        Some(lime_tts::TtsEngineKind::Kokoro)
+    } else {
+        None
+    }
 }
 
 /// 扫描 `models/tts/` 下的所有 `.limeword` 预推理词库包。
@@ -504,18 +563,6 @@ pub const ORT_ARCHIVE_URLS: &[&str] = &[
 pub const ORT_ARCHIVE_BYTES: u64 = 16_698_767;
 #[cfg(not(windows))]
 pub const ORT_ARCHIVE_BYTES: u64 = 27_780_211;
-
-pub const KOKORO_MODEL_URLS: &[&str] = &[
-    "https://hf-mirror.com/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-    "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-];
-pub const KOKORO_MODEL_BYTES: u64 = 92_000_000;
-
-pub const KOKORO_VOICES_URLS: &[&str] = &[
-    "https://v6.gh-proxy.org/https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
-];
-pub const KOKORO_VOICES_BYTES: u64 = 28_000_000;
 
 /// 缓存/数据目录（分析中间产物：16k wav、whisper json）
 pub fn data_dir() -> PathBuf {

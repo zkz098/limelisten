@@ -3,8 +3,10 @@
 use crate::tts_session::{worker_loop, TtsCmd, WordReadConfig};
 use crate::{paths, MainWindow};
 use crossbeam_channel::{bounded, Sender};
-use lime_tts::engine::KokoroEngine;
-use lime_tts::{LimeWordPack, DEFAULT_VOICE_ID, KOKORO_SAMPLE_RATE, PRESET_VOICES};
+use lime_tts::{
+    default_voice_for, preset_voices_for, LimeWordPack, TtsConfig, TtsEngineKind, TtsService,
+    POCKET_DEFAULT_VOICE_ID, POCKET_PRESET_VOICES, POCKET_SAMPLE_RATE, PRESET_VOICES,
+};
 use slint::ComponentHandle as _;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -52,12 +54,7 @@ impl TtsController {
             return;
         }
         let clean = lime_tts::g2p::normalize_word(raw_word);
-        let voice_id = ui.get_tts_voice().to_string();
-        let voice_id = if voice_id.is_empty() {
-            DEFAULT_VOICE_ID.to_string()
-        } else {
-            voice_id
-        };
+        let voice_id = resolved_voice_id(&ui.get_tts_voice());
         ui.set_status(format!("带读: {clean}").into());
         let _ = self.tx.try_send(TtsCmd::SpeakOnce {
             text: clean,
@@ -139,7 +136,7 @@ impl TtsController {
         default_stem: &str,
     ) {
         if !paths::tts_installed() {
-            ui.set_status("请先安装 Kokoro-82M 推理引擎后再导出 .limeword".into());
+            ui.set_status("请先下载本地带读推理引擎后再导出 .limeword".into());
             return;
         }
         let mut set = std::collections::BTreeSet::new();
@@ -171,12 +168,7 @@ impl TtsController {
             return;
         }
 
-        let voice_id = ui.get_tts_voice().to_string();
-        let voice_id = if voice_id.is_empty() {
-            DEFAULT_VOICE_ID.to_string()
-        } else {
-            voice_id
-        };
+        let voice_id = resolved_voice_id(&ui.get_tts_voice());
         ui.set_tts_downloading(true);
         ui.set_tts_download_status(format!("准备预推理 {} 词…", unique_words.len()).into());
 
@@ -217,7 +209,8 @@ fn push_dl_status(ui_weak: &slint::Weak<MainWindow>, msg: String) {
 }
 
 pub fn refresh_tts_ui(ui: &MainWindow) {
-    let installed = paths::tts_installed();
+    let active_engine = paths::active_tts_engine();
+    let installed = active_engine.is_some();
     let vc_ok = lime_tts::vc_runtime_available();
     let vc_missing = installed && !vc_ok;
     let pack_count = paths::find_limeword_packs().len();
@@ -231,10 +224,17 @@ pub fn refresh_tts_ui(ui: &MainWindow) {
             "缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64".to_string()
         };
         ui.set_tts_status(msg.into());
-    } else if installed && pack_count > 0 {
-        ui.set_tts_status(format!("Kokoro-82M + {pack_count} 个离线 .limeword 词库就绪").into());
-    } else if installed {
-        ui.set_tts_status("Kokoro-82M (本地 ONNX) 已就绪".into());
+    } else if let Some(kind) = active_engine {
+        let name = match kind {
+            TtsEngineKind::Pocket => "Pocket TTS (~100M 本地 ONNX)",
+            TtsEngineKind::Kokoro => "Kokoro-82M (本地 ONNX)",
+        };
+        let msg = if pack_count > 0 {
+            format!("{name} + {pack_count} 个离线 .limeword 词库就绪")
+        } else {
+            format!("{name} 已就绪")
+        };
+        ui.set_tts_status(msg.into());
     } else if pack_count > 0 {
         ui.set_tts_status(format!("已加载 {pack_count} 个离线 .limeword 词库 (免模型秒播)").into());
     } else {
@@ -242,11 +242,8 @@ pub fn refresh_tts_ui(ui: &MainWindow) {
         if paths::find_onnxruntime_dylib().is_none() {
             missing.push("ONNX Runtime");
         }
-        if paths::find_tts_model().is_none() {
-            missing.push("Kokoro 模型");
-        }
-        if paths::find_tts_voices().is_none() {
-            missing.push("音色库");
+        if paths::find_pocket_bundle_dir().is_none() {
+            missing.push("Pocket TTS 模型");
         }
         ui.set_tts_status(
             format!(
@@ -256,12 +253,45 @@ pub fn refresh_tts_ui(ui: &MainWindow) {
             .into(),
         );
     }
-    if ui.get_tts_voice().is_empty() {
-        ui.set_tts_voice(DEFAULT_VOICE_ID.into());
+
+    let kind = active_engine.unwrap_or(TtsEngineKind::Pocket);
+    let voices = preset_voices_for(kind);
+    let cur = ui.get_tts_voice().to_string();
+    if !voices.iter().any(|v| v.id == cur) {
+        ui.set_tts_voice(default_voice_for(kind).into());
     }
-    if ui.get_tts_voice_label().is_empty() {
-        ui.set_tts_voice_label(voice_label_for(DEFAULT_VOICE_ID).into());
+    ui.set_tts_voice_label(voice_label_for(&ui.get_tts_voice()).into());
+}
+
+fn resolved_voice_id(raw: &str) -> String {
+    if !raw.is_empty() {
+        return raw.to_string();
     }
+    paths::active_tts_engine()
+        .map(default_voice_for)
+        .unwrap_or(POCKET_DEFAULT_VOICE_ID)
+        .to_string()
+}
+
+fn create_export_service(voice_id: &str, speed: f32) -> Result<TtsService, String> {
+    let Some(dylib) = paths::find_onnxruntime_dylib() else {
+        return Err("请先安装 ONNX Runtime 到 tools/tts".into());
+    };
+    let pocket_dir = paths::find_pocket_bundle_dir();
+    let model = paths::find_tts_model();
+    let voices = paths::find_tts_voices();
+    if pocket_dir.is_none() && (model.is_none() || voices.is_none()) {
+        return Err("请先下载 Pocket TTS 模型到 models/tts/pocket".into());
+    }
+    Ok(TtsService::new(TtsConfig {
+        dylib_path: Some(dylib),
+        pocket_dir,
+        model_path: model,
+        voices_path: voices,
+        voice_id: voice_id.to_string(),
+        speed,
+        threads: 4,
+    }))
 }
 
 /// 预推理生成 `.limeword` 词库包（输入支持 `.limed` 缓存或普通英文 `.txt` 词表/文章）。
@@ -271,25 +301,17 @@ pub fn build_limeword_pack(
     voice_id: &str,
     speed: f32,
 ) -> anyhow::Result<usize> {
-    let (Some(dylib), Some(model), Some(voices)) = (
-        paths::find_onnxruntime_dylib(),
-        paths::find_tts_model(),
-        paths::find_tts_voices(),
-    ) else {
-        anyhow::bail!("请先安装 ONNX Runtime 与 Kokoro-82M 模型到 tools/tts 与 models/tts");
-    };
-
+    let mut svc = create_export_service(voice_id, speed).map_err(anyhow::Error::msg)?;
     let words = extract_unique_words(input_path)?;
     if words.is_empty() {
         anyhow::bail!("输入文件中未提取到任何有效英文单词");
     }
 
-    let mut engine = KokoroEngine::load(&dylib, &model, &voices, 4)?;
-    let mut pack = LimeWordPack::new(voice_id, speed, KOKORO_SAMPLE_RATE);
+    let mut pack = LimeWordPack::new(voice_id, speed, POCKET_SAMPLE_RATE);
     let total = words.len();
     for (idx, word) in words.iter().enumerate() {
-        match engine.synthesize(word, voice_id, speed) {
-            Ok(pcm) => pack.insert_f32(word, &pcm),
+        match svc.synthesize_uncached(word) {
+            Ok((pcm, _sr)) => pack.insert_f32(word, &pcm),
             Err(e) => eprintln!("[limeword] 跳过 `{word}`: {e}"),
         }
         if (idx + 1) % 50 == 0 || idx + 1 == total {
@@ -330,11 +352,12 @@ fn extract_unique_words(input_path: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn voice_label_for(id: &str) -> &'static str {
-    PRESET_VOICES
+    POCKET_PRESET_VOICES
         .iter()
+        .chain(PRESET_VOICES.iter())
         .find(|v| v.id == id)
         .map(|v| v.label)
-        .unwrap_or("Heart (美音女声·推荐)")
+        .unwrap_or("Alba (自然女声·推荐)")
 }
 
 /// 统一处理字幕单词点击：开启带读模式时暂停主播放并朗读单词，否则跳转播放位置。
@@ -382,13 +405,15 @@ pub fn wire_tts(ui: &MainWindow, ctrl: &TtsController) {
     let ui_weak = ui.as_weak();
     ui.on_cycle_tts_voice(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
+        let kind = paths::active_tts_engine().unwrap_or(TtsEngineKind::Pocket);
+        let voices = preset_voices_for(kind);
         let cur = ui.get_tts_voice().to_string();
-        let idx = PRESET_VOICES
+        let idx = voices
             .iter()
             .position(|v| v.id == cur)
-            .map(|i| (i + 1) % PRESET_VOICES.len())
+            .map(|i| (i + 1) % voices.len())
             .unwrap_or(0);
-        let next = &PRESET_VOICES[idx];
+        let next = &voices[idx];
         ui.set_tts_voice(next.id.into());
         ui.set_tts_voice_label(next.label.into());
         ui.set_status(format!("带读音色切换为: {}", next.label).into());
@@ -450,18 +475,11 @@ fn build_limeword_from_list(
     voice_id: &str,
     speed: f32,
 ) -> Result<usize, String> {
-    let (Some(dylib), Some(model), Some(voices)) = (
-        paths::find_onnxruntime_dylib(),
-        paths::find_tts_model(),
-        paths::find_tts_voices(),
-    ) else {
-        return Err("缺少 ONNX Runtime 或 Kokoro-82M 模型".into());
-    };
-    let mut engine = KokoroEngine::load(&dylib, &model, &voices, 4).map_err(|e| e.to_string())?;
-    let mut pack = LimeWordPack::new(voice_id, speed, KOKORO_SAMPLE_RATE);
+    let mut svc = create_export_service(voice_id, speed)?;
+    let mut pack = LimeWordPack::new(voice_id, speed, POCKET_SAMPLE_RATE);
     let total = words.len();
     for (idx, word) in words.iter().enumerate() {
-        if let Ok(pcm) = engine.synthesize(word, voice_id, speed) {
+        if let Ok((pcm, _sr)) = svc.synthesize_uncached(word) {
             pack.insert_f32(word, &pcm);
         }
         if (idx + 1) % 10 == 0 || idx + 1 == total {
@@ -473,28 +491,134 @@ fn build_limeword_from_list(
     Ok(pack.len())
 }
 
+struct PocketAssetSpec {
+    rel_path: &'static str,
+    label: &'static str,
+    expected_bytes: u64,
+    urls: &'static [&'static str],
+}
+
+const POCKET_ASSETS: &[PocketAssetSpec] = &[
+    PocketAssetSpec {
+        rel_path: "bundle.json",
+        label: "Pocket 配置",
+        expected_bytes: 24_381,
+        urls: &[
+            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/bundle.json",
+            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/bundle.json",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "tokenizer.json",
+        label: "Pocket 分词器",
+        expected_bytes: 245_020,
+        urls: &[
+            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/tokenizer.json",
+            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/tokenizer.json",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "text_conditioner.onnx",
+        label: "Text Conditioner",
+        expected_bytes: 16_388_344,
+        urls: &[
+            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/text_conditioner.onnx",
+            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/text_conditioner.onnx",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "flow_lm_main_int8.onnx",
+        label: "Flow LM 主干",
+        expected_bytes: 76_341_079,
+        urls: &[
+            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_main_int8.onnx",
+            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_main_int8.onnx",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "flow_lm_flow_int8.onnx",
+        label: "Flow 采样头",
+        expected_bytes: 9_962_530,
+        urls: &[
+            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_flow_int8.onnx",
+            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_flow_int8.onnx",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "mimi_decoder.onnx",
+        label: "Mimi 声码器",
+        expected_bytes: 41_471_926,
+        urls: &[
+            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/mimi_decoder.onnx",
+            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/mimi_decoder.onnx",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "voices/alba.safetensors",
+        label: "音色 Alba",
+        expected_bytes: 6_244_152,
+        urls: &[
+            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/alba.safetensors",
+            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/alba.safetensors",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "voices/cosette.safetensors",
+        label: "音色 Cosette",
+        expected_bytes: 6_244_152,
+        urls: &[
+            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/cosette.safetensors",
+            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/cosette.safetensors",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "voices/marius.safetensors",
+        label: "音色 Marius",
+        expected_bytes: 6_244_152,
+        urls: &[
+            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/marius.safetensors",
+            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/marius.safetensors",
+        ],
+    },
+    PocketAssetSpec {
+        rel_path: "voices/javert.safetensors",
+        label: "音色 Javert",
+        expected_bytes: 6_145_848,
+        urls: &[
+            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/javert.safetensors",
+            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/javert.safetensors",
+        ],
+    },
+];
+
 fn download_all_tts_assets(ui_weak: &slint::Weak<MainWindow>) -> Result<(), String> {
-    if paths::find_onnxruntime_dylib().is_none() {
+    let need_ort = paths::find_onnxruntime_dylib().is_none();
+    let total_steps = POCKET_ASSETS.len() + usize::from(need_ort);
+    let mut step = 0usize;
+
+    if need_ort {
+        step += 1;
+        push_dl_status(
+            ui_weak,
+            format!("ONNX Runtime ({step}/{total_steps}): 连接中…"),
+        );
         download_and_extract_ort(ui_weak)?;
     }
-    if paths::find_tts_model().is_none() {
-        let dest = paths::tts_models_dir().join(paths::KOKORO_MODEL_FILENAME);
+
+    let pocket_dir = paths::pocket_models_dir();
+    for spec in POCKET_ASSETS {
+        step += 1;
+        let dest = pocket_dir.join(spec.rel_path);
+        let min_bytes = crate::download::min_valid_download_bytes(spec.expected_bytes);
+        if std::fs::metadata(&dest).is_ok_and(|m| m.len() >= min_bytes) {
+            continue;
+        }
         download_with_mirrors(
             ui_weak,
-            "Kokoro-82M 模型 (2/3)",
-            paths::KOKORO_MODEL_URLS,
+            &format!("{} ({step}/{total_steps})", spec.label),
+            spec.urls,
             &dest,
-            paths::KOKORO_MODEL_BYTES,
-        )?;
-    }
-    if paths::find_tts_voices().is_none() {
-        let dest = paths::tts_models_dir().join(paths::KOKORO_VOICES_FILENAME);
-        download_with_mirrors(
-            ui_weak,
-            "Kokoro 音色库 (3/3)",
-            paths::KOKORO_VOICES_URLS,
-            &dest,
-            paths::KOKORO_VOICES_BYTES,
+            spec.expected_bytes,
         )?;
     }
     Ok(())

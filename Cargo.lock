@@ -3048,6 +3048,7 @@ dependencies = [
  "ort",
  "serde",
  "serde_json",
+ "signalsmith-stretch",
  "zip",
  "zstd",
 ]

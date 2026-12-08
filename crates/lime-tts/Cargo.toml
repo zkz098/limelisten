@@ -13,3 +13,4 @@ ort.workspace = true
 ndarray.workspace = true
 zstd.workspace = true
 zip.workspace = true
+signalsmith-stretch.workspace = true

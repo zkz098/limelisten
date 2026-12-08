@@ -1,6 +1,5 @@
 //! 轻量级短音频播放器：用于单词带读等即时 PCM 播报，支持随时打断并立即播新音频。
 
-use crate::resample::LinearResampler;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use lime_core::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -167,15 +166,54 @@ where
         .map_err(|e| Error::Decode(format!("build_output_stream: {e}")))
 }
 
+/// 4 点 Catmull-Rom 三次插值单声道重采样，减轻 24kHz -> 48kHz 上采样高频毛刺。
 fn resample_mono(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if input.len() < 2 || src_rate == 0 || dst_rate == 0 {
+    if input.len() < 2 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return input.to_vec();
     }
-    let mut r = LinearResampler::new(src_rate, dst_rate, 1);
-    let est = ((input.len() as u64 * dst_rate as u64) / src_rate as u64) as usize + 16;
-    let mut out = vec![0.0f32; est];
-    let want = r.max_output_frames(input.len()).min(out.len());
-    let _ = r.process(input, &mut out[..want]);
-    out.truncate(want);
+    let step = src_rate as f64 / dst_rate as f64;
+    let out_len = (((input.len() - 1) as f64 / step).floor() as usize) + 1;
+    let mut out = Vec::with_capacity(out_len);
+    let max_idx = (input.len() - 1) as isize;
+    let sample_at = |idx: isize| -> f32 { input[idx.clamp(0, max_idx) as usize] };
+
+    for o in 0..out_len {
+        let pos = o as f64 * step;
+        let i = pos.floor() as isize;
+        let t = (pos - i as f64) as f32;
+        let y0 = sample_at(i - 1);
+        let y1 = sample_at(i);
+        let y2 = sample_at(i + 1);
+        let y3 = sample_at(i + 2);
+
+        let a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c = -0.5 * y0 + 0.5 * y2;
+        let d = y1;
+        out.push((((a * t + b) * t + c) * t + d).clamp(-1.0, 1.0));
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resample_mono;
+
+    #[test]
+    fn cubic_resample_preserves_frequency_and_bounds() {
+        let (src, dst, f0) = (24_000u32, 48_000u32, 1000.0f32);
+        let x: Vec<f32> = (0..src as usize)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * f0 * i as f32 / src as f32).sin())
+            .collect();
+        let y = resample_mono(&x, src, dst);
+        assert!(y.len() >= 47_990 && y.len() <= 48_005);
+        assert!(y.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        let zc = y
+            .windows(2)
+            .filter(|w| (w[0] <= 0.0) != (w[1] <= 0.0))
+            .count();
+        let est = zc as f32 * dst as f32 / (2.0 * y.len() as f32);
+        assert!((est - f0).abs() < 15.0, "est={est}, expected={f0}");
+    }
 }

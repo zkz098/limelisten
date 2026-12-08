@@ -3,7 +3,7 @@
 use crate::{paths, MainWindow};
 use crossbeam_channel::Receiver;
 use lime_audio::OneShotPlayer;
-use lime_tts::{TtsConfig, TtsService, DEFAULT_VOICE_ID};
+use lime_tts::{TtsConfig, TtsService, POCKET_DEFAULT_VOICE_ID};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,9 @@ fn is_fatal_tts_error(msg: &str) -> bool {
     lime_tts::is_vc_runtime_error(msg)
         || msg.contains("ONNX Runtime")
         || msg.contains("加载 Kokoro 模型失败")
+        || msg.contains("加载 Pocket TTS")
         || msg.contains("下载 Kokoro-82M")
+        || msg.contains("下载本地带读引擎")
         || msg.contains("下载本地推理引擎")
 }
 
@@ -111,7 +113,7 @@ impl ReadSession {
             active: false,
             paused: false,
             config: WordReadConfig {
-                voice_id: DEFAULT_VOICE_ID.to_string(),
+                voice_id: POCKET_DEFAULT_VOICE_ID.to_string(),
                 speed: 0.95,
                 repeat_count: 1,
                 smart_pause: true,
@@ -177,15 +179,19 @@ fn ensure_service_and_player(
     speed: f32,
 ) -> Result<(), String> {
     let dylib = paths::find_onnxruntime_dylib();
+    let pocket_dir = paths::find_pocket_bundle_dir();
     let model = paths::find_tts_model();
     let voices = paths::find_tts_voices();
     let packs = paths::find_limeword_packs();
-    if packs.is_empty() && (dylib.is_none() || model.is_none() || voices.is_none()) {
+    let has_engine =
+        dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
+    if packs.is_empty() && !has_engine {
         return Err("请先下载带读引擎或导入 .limeword".to_string());
     }
     let svc = service.get_or_insert_with(|| {
         TtsService::new(TtsConfig {
             dylib_path: dylib.clone(),
+            pocket_dir: pocket_dir.clone(),
             model_path: model.clone(),
             voices_path: voices.clone(),
             voice_id: voice_id.to_string(),
@@ -193,6 +199,7 @@ fn ensure_service_and_player(
             threads: 2,
         })
     });
+    svc.update_pocket_dir(pocket_dir);
     svc.update_paths(dylib, model, voices);
     svc.ensure_limeword_packs(&packs);
     svc.update_voice(voice_id);

@@ -39,7 +39,7 @@ export component TtsEngineCard inherits Rectangle {
                 horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
-                    text: "单词带读引擎 (Kokoro-82M 本地 ONNX)";
+                    text: "单词带读引擎 (Pocket TTS 本地 ONNX)";
                     font-size: 12px;
                     font-weight: 700;
                     color: root.title-color;
@@ -98,7 +98,7 @@ export component TtsEngineCard inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
-                    Text { text: "一键下载 (~130MB)"; font-size: 11px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
+                    Text { text: "一键下载 (~180MB)"; font-size: 11px; font-weight: 600; color: #ffffff; vertical-alignment: center; }
                 }
                 dl-touch := TouchArea { mouse-cursor: pointer; clicked => { root.download(); } }
             }

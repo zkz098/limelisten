@@ -19,7 +19,53 @@ pub struct VoiceMeta {
     pub accent: &'static str,
 }
 
-/// 英语听力带读推荐预设音色（涵盖美音/英音、男女声）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsEngineKind {
+    Pocket,
+    Kokoro,
+}
+
+/// Pocket TTS 预设音色表（4 个官方英文说话人，预计算 `.safetensors`）。
+pub const POCKET_PRESET_VOICES: &[VoiceMeta] = &[
+    VoiceMeta {
+        id: "alba",
+        label: "Alba (自然女声·推荐)",
+        accent: "en",
+    },
+    VoiceMeta {
+        id: "cosette",
+        label: "Cosette (清晰女声)",
+        accent: "en",
+    },
+    VoiceMeta {
+        id: "marius",
+        label: "Marius (沉稳男声)",
+        accent: "en",
+    },
+    VoiceMeta {
+        id: "javert",
+        label: "Javert (浑厚男声)",
+        accent: "en",
+    },
+];
+
+pub const POCKET_DEFAULT_VOICE_ID: &str = "alba";
+
+pub fn preset_voices_for(kind: TtsEngineKind) -> &'static [VoiceMeta] {
+    match kind {
+        TtsEngineKind::Pocket => POCKET_PRESET_VOICES,
+        TtsEngineKind::Kokoro => PRESET_VOICES,
+    }
+}
+
+pub fn default_voice_for(kind: TtsEngineKind) -> &'static str {
+    match kind {
+        TtsEngineKind::Pocket => POCKET_DEFAULT_VOICE_ID,
+        TtsEngineKind::Kokoro => DEFAULT_VOICE_ID,
+    }
+}
+
+/// 英语听力带读推荐预设音色（Kokoro-82M 兼容音色表）。
 pub const PRESET_VOICES: &[VoiceMeta] = &[
     VoiceMeta {
         id: "af_heart",
