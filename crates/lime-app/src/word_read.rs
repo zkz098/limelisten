@@ -29,7 +29,7 @@ pub struct ParsedWord {
 
 /// 解析用户输入的单词表文本：
 /// - 支持每行一个单词/短语，或逗号/分号分隔；
-/// - 自动去除常见序号前缀（如 `1.`、`1)`、`- `、`• `）；
+/// - 自动去除常见序号与标记前缀（如 `1.`、`1)`、`- `、`• `、`■`、`□`、`▲`、`△`、`*`、`★` 等）；
 /// - 支持提取行内音标/中文释义作为备注（如 `abandon /əˈbændən/ v. 放弃`）。
 pub fn parse_word_list(raw: &str) -> Vec<ParsedWord> {
     let mut out = Vec::new();
@@ -58,20 +58,64 @@ fn is_cjk(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
+fn is_leading_marker(c: char) -> bool {
+    matches!(
+        c,
+        '*' | '＊'
+            | '•'
+            | '·'
+            | '‧'
+            | '∙'
+            | '‣'
+            | '⁃'
+            | '※'
+            | '†'
+            | '‡'
+            | '§'
+            | '√'
+            | '〇'
+            | '\u{2190}'..='\u{21FF}' // 箭头（→、⇒ 等）
+            | '\u{25A0}'..='\u{25FF}' // 几何图形（■、□、▪、▫、▲、△、▶、▸、◆、◇、●、○ 等）
+            | '\u{2600}'..='\u{26FF}' // 杂项符号（★、☆、☐、☑、☒ 等）
+            | '\u{2700}'..='\u{27BF}' // 装饰符号（✓、✔、✦、✧、❖、➤ 等）
+            | '\u{2B00}'..='\u{2BFF}' // 补充几何与星形符号（⬛、⬜、⭐ 等）
+            | '\u{1F532}'..='\u{1F53D}' // 彩色几何标记（🔺、🔻、🔸、🔹、🔶、🔷、🔲、🔳 等）
+            | '\u{1F7E0}'..='\u{1F7EB}' // 彩色圆点与方块标记（🟥..🟫 等）
+            | '\u{FE0E}'
+            | '\u{FE0F}' // 紧跟标记符号后的变体选择符
+    )
+}
+
 fn strip_list_prefix(s: &str) -> &str {
-    let s = s.trim();
-    for bullet in ["- ", "* ", "• ", "· "] {
-        if let Some(rest) = s.strip_prefix(bullet) {
-            return rest.trim_start();
+    let mut s = s.trim();
+    loop {
+        let before = s;
+        s = s.trim_start_matches(is_leading_marker).trim_start();
+
+        for bullet in ["- ", "+ ", "– ", "— ", "[ ]", "[x]", "[X]"] {
+            if let Some(rest) = s.strip_prefix(bullet) {
+                s = rest.trim_start();
+                break;
+            }
         }
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')' | b':') {
-        return s[i + 1..].trim_start();
+
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let after_digits = &s[digits..];
+            if let Some(rest) = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix(')'))
+                .or_else(|| after_digits.strip_prefix(':'))
+                .or_else(|| after_digits.strip_prefix('、'))
+                .or_else(|| after_digits.strip_prefix('）'))
+            {
+                s = rest.trim_start();
+            }
+        }
+
+        if s.len() == before.len() {
+            break;
+        }
     }
     s
 }
@@ -591,5 +635,92 @@ mod tests {
         assert_eq!(parsed[0].note, "8 词");
         assert_eq!(parsed[1].word, "Everyone was friendly!");
         assert_eq!(parsed[1].note, "3 词");
+    }
+
+    #[test]
+    fn strips_leading_marker_symbols_with_or_without_spaces() {
+        let parsed = parse_word_list(
+            "■abandon\n\
+             □ banana n. 香蕉\n\
+             ▲ look forward to 期待\n\
+             △ability\n\
+             *apple\n\
+             ★cherry\n\
+             ▪️date\n\
+             🔺eggplant\n\
+             1. △abandon /əˈbændən/ v. 放弃\n\
+             2) **important adj. 重要的\n\
+             - [ ] □orange\n\
+             △ 3. pear\n\
+             △apple, *banana; ■cherry\n\
+             ***\n\
+             ■□△\n\
+             ■ 第一单元",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedWord {
+                    word: "abandon".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "banana".into(),
+                    note: "n. 香蕉".into(),
+                },
+                ParsedWord {
+                    word: "look forward to".into(),
+                    note: "期待".into(),
+                },
+                ParsedWord {
+                    word: "ability".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "apple".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "cherry".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "date".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "eggplant".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "abandon".into(),
+                    note: "/əˈbændən/ v. 放弃".into(),
+                },
+                ParsedWord {
+                    word: "important".into(),
+                    note: "adj. 重要的".into(),
+                },
+                ParsedWord {
+                    word: "orange".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "pear".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "apple".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "banana".into(),
+                    note: "".into(),
+                },
+                ParsedWord {
+                    word: "cherry".into(),
+                    note: "".into(),
+                },
+            ]
+        );
     }
 }
