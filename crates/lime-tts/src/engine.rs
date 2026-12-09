@@ -124,8 +124,12 @@ impl KokoroEngine {
             .map_err(|e| Error::Tts(format!("创建 ONNX SessionBuilder 失败: {e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| Error::Tts(format!("设置 ONNX 优化等级失败: {e}")))?
-            .with_intra_threads(threads.clamp(1, 4))
+            .with_intra_threads(threads.clamp(1, 6))
             .map_err(|e| Error::Tts(format!("设置 ONNX 线程数失败: {e}")))?
+            .with_inter_threads(1)
+            .map_err(|e| Error::Tts(format!("设置 ONNX inter 线程失败: {e}")))?
+            .with_parallel_execution(false)
+            .map_err(|e| Error::Tts(format!("设置 ONNX 并行模式失败: {e}")))?
             .commit_from_file(model_path)
             .map_err(|e| Error::Tts(format!("加载 Kokoro 模型失败: {e}")))?;
 

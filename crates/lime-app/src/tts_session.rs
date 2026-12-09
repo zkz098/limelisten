@@ -172,6 +172,17 @@ fn push_wr_status(ui_weak: &slint::Weak<MainWindow>, live_status: String) {
     });
 }
 
+fn default_tts_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    match cores {
+        0..=2 => 2,
+        3..=4 => 3,
+        _ => 4,
+    }
+}
+
 fn ensure_service_and_player(
     service: &mut Option<TtsService>,
     player: &mut Option<Arc<OneShotPlayer>>,
@@ -196,7 +207,7 @@ fn ensure_service_and_player(
             voices_path: voices.clone(),
             voice_id: voice_id.to_string(),
             speed,
-            threads: 2,
+            threads: default_tts_threads(),
         })
     });
     svc.update_pocket_dir(pocket_dir);

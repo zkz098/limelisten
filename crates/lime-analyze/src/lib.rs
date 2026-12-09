@@ -92,6 +92,91 @@ pub fn energy_envelope(samples: &[f32], sample_rate: u32, params: &AnalyzeParams
     acc.finish().0
 }
 
+struct BlockRingState {
+    blocks: Vec<f64>,
+    ring_pos: usize,
+    filled_blocks: usize,
+    cur_block_sq: f64,
+    cur_block_len: usize,
+}
+
+impl BlockRingState {
+    fn push(&mut self, frame: usize, hop: usize, samples: &[f32], env: &mut Vec<f32>) {
+        let mut pos = 0usize;
+        while pos < samples.len() {
+            let take = (hop - self.cur_block_len).min(samples.len() - pos);
+            let mut sum = self.cur_block_sq;
+            for &s in &samples[pos..pos + take] {
+                let v = s as f64;
+                sum += v * v;
+            }
+            self.cur_block_sq = sum;
+            self.cur_block_len += take;
+            pos += take;
+
+            if self.cur_block_len == hop {
+                self.blocks[self.ring_pos] = self.cur_block_sq;
+                self.ring_pos = (self.ring_pos + 1) % self.blocks.len();
+                self.filled_blocks += 1;
+                self.cur_block_sq = 0.0;
+                self.cur_block_len = 0;
+                if self.filled_blocks >= self.blocks.len() {
+                    let mean_sq = self.blocks.iter().sum::<f64>() / frame as f64;
+                    env.push((10.0 * (mean_sq + 1e-20).log10()) as f32);
+                }
+            }
+        }
+    }
+}
+
+struct SlidingBufState {
+    sq_buf: Vec<f64>,
+    head: usize,
+    skip: usize,
+}
+
+impl SlidingBufState {
+    fn push(&mut self, frame: usize, hop: usize, mut samples: &[f32], env: &mut Vec<f32>) {
+        if self.skip > 0 {
+            let drop = self.skip.min(samples.len());
+            self.skip -= drop;
+            samples = &samples[drop..];
+        }
+        if samples.is_empty() {
+            return;
+        }
+        self.sq_buf
+            .extend(samples.iter().map(|&s| (s as f64) * (s as f64)));
+        let inv_frame = 1.0 / frame as f64;
+        while self.sq_buf.len() - self.head >= frame {
+            let mean_sq = self.sq_buf[self.head..self.head + frame]
+                .iter()
+                .sum::<f64>()
+                * inv_frame;
+            env.push((10.0 * (mean_sq + 1e-20).log10()) as f32);
+            if self.sq_buf.len() - self.head >= hop {
+                self.head += hop;
+            } else {
+                self.skip = hop - (self.sq_buf.len() - self.head);
+                self.sq_buf.clear();
+                self.head = 0;
+                return;
+            }
+        }
+        if self.head >= frame.max(hop) * 4 {
+            let rem = self.sq_buf.len() - self.head;
+            self.sq_buf.copy_within(self.head.., 0);
+            self.sq_buf.truncate(rem);
+            self.head = 0;
+        }
+    }
+}
+
+enum EnvelopeMode {
+    BlockRing(BlockRingState),
+    SlidingBuf(SlidingBufState),
+}
+
 /// 流式能量包络累加器：内存只与一个分析窗口有关，不随音频时长增长。
 ///
 /// 切分/叮咚检测只需要 5 ms 级的包络，不需要把整段 PCM 留在内存里。
@@ -100,9 +185,7 @@ pub struct EnvelopeAccumulator {
     frame: usize,
     hop: usize,
     sample_rate: u32,
-    pending: Vec<f32>,
-    /// hop > frame 时，下一帧开始前还要从后续输入里丢弃的样本数。
-    skip: usize,
+    mode: EnvelopeMode,
     env: Vec<f32>,
 }
 
@@ -111,53 +194,34 @@ impl EnvelopeAccumulator {
         let sr = sample_rate.max(1);
         let frame = ((frame_ms / 1000.0) * sr as f32).round().max(1.0) as usize;
         let hop = ((hop_ms / 1000.0) * sr as f32).round().max(1.0) as usize;
+        let mode = if hop <= frame && frame.is_multiple_of(hop) {
+            EnvelopeMode::BlockRing(BlockRingState {
+                blocks: vec![0.0; frame / hop],
+                ring_pos: 0,
+                filled_blocks: 0,
+                cur_block_sq: 0.0,
+                cur_block_len: 0,
+            })
+        } else {
+            EnvelopeMode::SlidingBuf(SlidingBufState {
+                sq_buf: Vec::with_capacity(frame + hop * 4),
+                head: 0,
+                skip: 0,
+            })
+        };
         Self {
             frame,
             hop,
             sample_rate: sr,
-            pending: Vec::with_capacity(frame + hop),
-            skip: 0,
+            mode,
             env: Vec::new(),
         }
     }
 
-    pub fn push(&mut self, mut samples: &[f32]) {
-        // 解码器可能一次给很大一块；限制单次缓冲量，避免每 hop 都搬运整个大 Vec，
-        // 把 `drain(..hop)` 退化成 O(n²)。
-        let step = self.frame.max(self.hop);
-        while !samples.is_empty() {
-            let take = samples.len().min(step);
-            self.pending.extend_from_slice(&samples[..take]);
-            samples = &samples[take..];
-            self.process_pending();
-        }
-    }
-
-    fn process_pending(&mut self) {
-        loop {
-            if self.skip > 0 {
-                let n = self.skip.min(self.pending.len());
-                self.pending.drain(..n);
-                self.skip -= n;
-                if self.skip > 0 {
-                    break;
-                }
-            }
-            if self.pending.len() < self.frame {
-                break;
-            }
-            let seg = &self.pending[..self.frame];
-            let mean_sq =
-                seg.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>() / self.frame as f64;
-            self.env.push((10.0 * (mean_sq + 1e-20).log10()) as f32);
-            // 帧间重叠：丢掉一个 hop 后，缓冲区起点就是下一帧的起点。
-            // hop > frame 时这次输入可能还不够丢，记下剩余量等后续样本补齐。
-            if self.pending.len() >= self.hop {
-                self.pending.drain(..self.hop);
-            } else {
-                self.skip = self.hop - self.pending.len();
-                self.pending.clear();
-            }
+    pub fn push(&mut self, samples: &[f32]) {
+        match &mut self.mode {
+            EnvelopeMode::BlockRing(st) => st.push(self.frame, self.hop, samples, &mut self.env),
+            EnvelopeMode::SlidingBuf(st) => st.push(self.frame, self.hop, samples, &mut self.env),
         }
     }
 

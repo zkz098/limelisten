@@ -31,6 +31,25 @@ pub fn wav_16k_path(audio: &Path) -> PathBuf {
 
 /// 单遍流式分析：解码 → 单声道 → 同步计算包络/叮咚/数字静音，
 /// 需要时顺手写 16 kHz 转写输入。内存只与解码块和包络有关，不随音频时长增长。
+fn downsample_to_mono<'a>(buf: &'a [f32], channels: usize, mono: &'a mut Vec<f32>) -> &'a [f32] {
+    if channels <= 1 {
+        return buf;
+    }
+    mono.clear();
+    mono.reserve(buf.len() / channels + 1);
+    if channels == 2 {
+        for frame in buf.chunks_exact(2) {
+            mono.push((frame[0] + frame[1]) * 0.5);
+        }
+    } else {
+        let inv = 1.0 / channels as f32;
+        for frame in buf.chunks(channels) {
+            mono.push(frame.iter().sum::<f32>() * inv);
+        }
+    }
+    mono
+}
+
 fn analyze_streaming(
     path: &Path,
     export_wav: Option<&Path>,
@@ -77,16 +96,7 @@ fn analyze_streaming(
                 return Err(e.into());
             }
         };
-        let samples: &[f32] = if channels <= 1 {
-            buf
-        } else {
-            mono.clear();
-            mono.reserve(buf.len() / channels + 1);
-            for frame in buf.chunks(channels) {
-                mono.push(frame.iter().sum::<f32>() / channels as f32);
-            }
-            &mono
-        };
+        let samples = downsample_to_mono(buf, channels, &mut mono);
 
         energy.push(samples);
         if let Some(acc) = chime_rms.as_mut() {

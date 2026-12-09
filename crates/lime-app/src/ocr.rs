@@ -19,6 +19,7 @@ const DET_BOX_THRESH: f32 = 0.50;
 const DET_UNCLIP_RATIO: f32 = 1.60;
 const REC_HEIGHT: u32 = 48;
 const REC_MIN_SCORE: f32 = 0.50;
+const REC_BATCH_SIZE: usize = 8;
 
 /// 单个检测到的文本框（原图像素坐标）。
 #[derive(Debug, Clone, Copy)]
@@ -63,23 +64,9 @@ impl OcrEngine {
     /// 从已知路径加载引擎。
     pub fn load(dylib_path: &Path, det_path: &Path, rec_path: &Path) -> Result<Self, String> {
         let env = lime_tts::ensure_ort_env(dylib_path).map_err(|e| e.to_string())?;
-        let det = Session::builder(env)
-            .map_err(|e| format!("创建 OCR Det SessionBuilder 失败: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("设置 OCR 优化级别失败: {e}"))?
-            .with_intra_threads(4)
-            .map_err(|e| format!("设置 OCR 线程数失败: {e}"))?
-            .commit_from_file(det_path)
-            .map_err(|e| format!("加载 OCR Det 模型失败: {e}"))?;
-
-        let rec = Session::builder(env)
-            .map_err(|e| format!("创建 OCR Rec SessionBuilder 失败: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("设置 OCR 优化级别失败: {e}"))?
-            .with_intra_threads(4)
-            .map_err(|e| format!("设置 OCR 线程数失败: {e}"))?
-            .commit_from_file(rec_path)
-            .map_err(|e| format!("加载 OCR Rec 模型失败: {e}"))?;
+        let threads = ocr_intra_threads();
+        let det = load_ocr_session(env, det_path, threads, "Det")?;
+        let rec = load_ocr_session(env, rec_path, threads, "Rec")?;
 
         let det_input_name = det
             .inputs()
@@ -112,12 +99,12 @@ impl OcrEngine {
             return Ok(String::new());
         }
         let rows = group_boxes_into_rows(boxes);
+        let row_texts = self.recognize_rows_batched(&rgb, &rows)?;
         let mut lines = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (row, texts) in rows.iter().zip(row_texts.iter()) {
             let mut line = String::new();
             let mut prev_x1: Option<u32> = None;
-            for b in row {
-                let text = self.recognize_box(&rgb, b)?;
+            for (b, text) in row.iter().zip(texts.iter()) {
                 if text.is_empty() {
                     continue;
                 }
@@ -127,7 +114,7 @@ impl OcrEngine {
                         line.push(' ');
                     }
                 }
-                line.push_str(&text);
+                line.push_str(text);
                 prev_x1 = Some(b.x1);
             }
             let trimmed = line.trim();
@@ -136,6 +123,89 @@ impl OcrEngine {
             }
         }
         Ok(lines.join("\n"))
+    }
+
+    fn recognize_rows_batched(
+        &mut self,
+        rgb: &RgbImage,
+        rows: &[Vec<TextBox>],
+    ) -> Result<Vec<Vec<String>>, String> {
+        let mut out: Vec<Vec<String>> = rows.iter().map(|r| vec![String::new(); r.len()]).collect();
+        let mut items: Vec<(usize, usize, TextBox, u32)> = Vec::new();
+        for (ri, row) in rows.iter().enumerate() {
+            for (ci, &b) in row.iter().enumerate() {
+                let (bw, bh) = (b.width(), b.height());
+                if bw >= 4 && bh >= 4 {
+                    let rec_w =
+                        ((REC_HEIGHT as f32 * (bw as f32 / bh as f32)).ceil() as u32).max(8);
+                    items.push((ri, ci, b, rec_w));
+                }
+            }
+        }
+        items.sort_by_key(|it| it.3);
+        for chunk in items.chunks(REC_BATCH_SIZE) {
+            if chunk.len() == 1 || self.recognize_rec_batch(rgb, chunk, &mut out).is_err() {
+                for &(ri, ci, b, _) in chunk {
+                    out[ri][ci] = self.recognize_box(rgb, b)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn recognize_rec_batch(
+        &mut self,
+        rgb: &RgbImage,
+        chunk: &[(usize, usize, TextBox, u32)],
+        out: &mut [Vec<String>],
+    ) -> Result<(), String> {
+        let batch_w = (chunk.last().map(|it| it.3).unwrap_or(8) as usize)
+            .div_ceil(8)
+            .max(1)
+            * 8;
+        let rec_h = REC_HEIGHT as usize;
+        let slot_len = 3 * rec_h * batch_w;
+        let mut buf = vec![0.0f32; chunk.len() * slot_len];
+        for (slot, &(_, _, b, rec_w)) in chunk.iter().enumerate() {
+            write_bgr_nchw_into(
+                rgb,
+                b,
+                rec_w,
+                REC_HEIGHT,
+                batch_w,
+                &mut buf[slot * slot_len..(slot + 1) * slot_len],
+            );
+        }
+        let input = Array4::from_shape_vec((chunk.len(), 3, rec_h, batch_w), buf)
+            .map_err(|e| format!("构造 Rec 批量张量失败: {e}"))?;
+        let tensor = TensorRef::from_array_view(&input)
+            .map_err(|e| format!("包装 Rec 批量张量失败: {e}"))?;
+        let outputs = self
+            .rec
+            .run(ort::inputs![self.rec_input_name.as_str() => tensor])
+            .map_err(|e| format!("运行 OCR Rec 批量推理失败: {e}"))?;
+        let (_, out_val) = outputs
+            .iter()
+            .next()
+            .ok_or_else(|| "OCR Rec 无输出".to_string())?;
+        let (shape, data) = out_val
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("读取 OCR Rec 批量输出失败: {e}"))?;
+        if shape.len() != 3 || shape[0] as usize != chunk.len() {
+            return Err(format!("意外的 Rec 批量输出维度: {shape:?}"));
+        }
+        let steps = shape[1] as usize;
+        let classes = shape[2] as usize;
+        let stride = steps * classes;
+        for (k, &(ri, ci, _, _)) in chunk.iter().enumerate() {
+            out[ri][ci] = ctc_greedy_decode(
+                &data[k * stride..(k + 1) * stride],
+                steps,
+                classes,
+                &self.vocab,
+            );
+        }
+        Ok(())
     }
 
     fn detect_boxes(&mut self, rgb: &RgbImage) -> Result<Vec<TextBox>, String> {
@@ -150,7 +220,17 @@ impl OcrEngine {
         let det_w = (((orig_w as f32 * scale) / 32.0).round() as u32).max(1) * 32;
         let det_h = (((orig_h as f32 * scale) / 32.0).round() as u32).max(1) * 32;
 
-        let input = build_bgr_nchw(rgb, 0, 0, orig_w, orig_h, det_w, det_h);
+        let input = build_bgr_nchw(
+            rgb,
+            TextBox {
+                x0: 0,
+                y0: 0,
+                x1: orig_w,
+                y1: orig_h,
+            },
+            det_w,
+            det_h,
+        );
         let tensor = TensorRef::from_array_view(&input)
             .map_err(|e| format!("构造 Det 输入张量失败: {e}"))?;
         let outputs = self
@@ -194,7 +274,7 @@ impl OcrEngine {
             return Ok(String::new());
         }
         let rec_w = ((REC_HEIGHT as f32 * (bw as f32 / bh as f32)).ceil() as u32).max(8);
-        let input = build_bgr_nchw(rgb, b.x0, b.y0, bw, bh, rec_w, REC_HEIGHT);
+        let input = build_bgr_nchw(rgb, b, rec_w, REC_HEIGHT);
         let tensor = TensorRef::from_array_view(&input)
             .map_err(|e| format!("构造 Rec 输入张量失败: {e}"))?;
         let outputs = self
@@ -266,50 +346,81 @@ fn ctc_greedy_decode(data: &[f32], steps: usize, classes: usize, vocab: &[String
     text
 }
 
-/// 将原图裁剪区域双线性缩放到 `(dst_w, dst_h)` 并输出 BGR NCHW `(val/255 - 0.5) / 0.5`。
-fn build_bgr_nchw(
+fn ocr_intra_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if cores <= 2 {
+        cores.max(1)
+    } else if cores <= 4 {
+        cores - 1
+    } else {
+        (cores - 1).min(6)
+    }
+}
+
+/// 将原图裁剪区域双线性缩放到 `(dst_w, dst_h)` 并写入指定 `stride_w` 的 BGR NCHW 缓冲。
+fn write_bgr_nchw_into(
     rgb: &RgbImage,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
+    crop: TextBox,
     dst_w: u32,
     dst_h: u32,
-) -> Array4<f32> {
-    let mut arr = Array4::<f32>::zeros((1, 3, dst_h as usize, dst_w as usize));
+    stride_w: usize,
+    dst: &mut [f32],
+) {
+    let (crop_w, crop_h) = (crop.width(), crop.height());
+    let img_w = rgb.width() as usize;
+    let raw = rgb.as_raw();
     let scale_x = crop_w as f32 / dst_w as f32;
     let scale_y = crop_h as f32 / dst_h as f32;
-    let max_x = (crop_x + crop_w).min(rgb.width()).saturating_sub(1);
-    let max_y = (crop_y + crop_h).min(rgb.height()).saturating_sub(1);
-
-    for dy in 0..dst_h {
-        let sy =
-            (crop_y as f32 + (dy as f32 + 0.5) * scale_y - 0.5).clamp(crop_y as f32, max_y as f32);
-        let y0 = sy.floor() as u32;
-        let y1 = (y0 + 1).min(max_y);
-        let wy = sy - y0 as f32;
-        for dx in 0..dst_w {
-            let sx = (crop_x as f32 + (dx as f32 + 0.5) * scale_x - 0.5)
-                .clamp(crop_x as f32, max_x as f32);
+    let max_x = crop.x1.min(rgb.width()).saturating_sub(1);
+    let max_y = crop.y1.min(rgb.height()).saturating_sub(1);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    let plane = dh * stride_w;
+    let x_lut: Vec<(usize, usize, f32)> = (0..dw)
+        .map(|dx| {
+            let sx = (crop.x0 as f32 + (dx as f32 + 0.5) * scale_x - 0.5)
+                .clamp(crop.x0 as f32, max_x as f32);
             let x0 = sx.floor() as u32;
-            let x1 = (x0 + 1).min(max_x);
-            let wx = sx - x0 as f32;
-
-            let p00 = rgb.get_pixel(x0, y0).0;
-            let p10 = rgb.get_pixel(x1, y0).0;
-            let p01 = rgb.get_pixel(x0, y1).0;
-            let p11 = rgb.get_pixel(x1, y1).0;
-
-            for c in 0..3 {
-                let rgb_ch = 2 - c; // BGR 顺序
-                let v0 = p00[rgb_ch] as f32 * (1.0 - wx) + p10[rgb_ch] as f32 * wx;
-                let v1 = p01[rgb_ch] as f32 * (1.0 - wx) + p11[rgb_ch] as f32 * wx;
-                let v = v0 * (1.0 - wy) + v1 * wy;
-                arr[[0, c, dy as usize, dx as usize]] = (v / 255.0 - 0.5) / 0.5;
-            }
+            (
+                x0 as usize * 3,
+                (x0 + 1).min(max_x) as usize * 3,
+                sx - x0 as f32,
+            )
+        })
+        .collect();
+    let (b_plane, rest) = dst.split_at_mut(plane);
+    let (g_plane, r_plane) = rest.split_at_mut(plane);
+    let norm = 2.0 / 255.0;
+    for dy in 0..dh {
+        let sy = (crop.y0 as f32 + (dy as f32 + 0.5) * scale_y - 0.5)
+            .clamp(crop.y0 as f32, max_y as f32);
+        let y0 = sy.floor() as u32;
+        let wy = sy - y0 as f32;
+        let iwy = 1.0 - wy;
+        let row0 = &raw[y0 as usize * img_w * 3..];
+        let row1 = &raw[(y0 + 1).min(max_y) as usize * img_w * 3..];
+        let dst_off = dy * stride_w;
+        for (dx, &(x0_off, x1_off, wx)) in x_lut.iter().enumerate() {
+            let iwx = 1.0 - wx;
+            let idx = dst_off + dx;
+            let ch = |c: usize| -> f32 {
+                let v0 = row0[x0_off + c] as f32 * iwx + row0[x1_off + c] as f32 * wx;
+                let v1 = row1[x0_off + c] as f32 * iwx + row1[x1_off + c] as f32 * wx;
+                (v0 * iwy + v1 * wy) * norm - 1.0
+            };
+            b_plane[idx] = ch(2);
+            g_plane[idx] = ch(1);
+            r_plane[idx] = ch(0);
         }
     }
-    arr
+}
+
+/// 将原图裁剪区域双线性缩放到 `(dst_w, dst_h)` 并输出 BGR NCHW `(val/255 - 0.5) / 0.5`。
+fn build_bgr_nchw(rgb: &RgbImage, crop: TextBox, dst_w: u32, dst_h: u32) -> Array4<f32> {
+    let mut data = vec![0.0f32; 3 * dst_h as usize * dst_w as usize];
+    write_bgr_nchw_into(rgb, crop, dst_w, dst_h, dst_w as usize, &mut data);
+    Array4::from_shape_vec((1, 3, dst_h as usize, dst_w as usize), data).expect("exact NCHW shape")
 }
 
 fn db_postprocess(prob: &[f32], w: usize, h: usize) -> Vec<TextBox> {
@@ -658,64 +769,26 @@ pub fn apply_loaded_exercise_text(
     ui.set_status(status.into());
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lime_core::{ExerciseMode, INTRO_TITLE};
-
-    #[test]
-    fn real_pdf_and_audio_end_to_end_when_present() {
-        let pdf_path = Path::new("../../听力宝典题目1-12.pdf");
-        let audio_path = Path::new(
-            "../../听力宝典音频1-12/008 2026版高考英语听力宝典强化训练 天津版-模拟试题1 试卷A 英美.mp3",
-        );
-        if !pdf_path.is_file() || !audio_path.is_file() {
-            return;
-        }
-
-        let pdf_bytes = std::fs::read(pdf_path).expect("read pdf");
-        let ocr_text =
-            extract_pdf_text_with_ocr(&pdf_bytes, Some("1-2"), |_| {}).expect("ocr pages 1-2");
-        let papers = lime_core::exercise_ocr::split_ocr_papers(&ocr_text);
-        assert!(
-            papers.len() >= 2,
-            "expected 试卷A and 试卷B, got {}",
-            papers.len()
-        );
-
-        let idx = pick_initial_paper_index(&papers, Some(audio_path));
-        assert_eq!(papers[idx].0, "试卷A");
-
-        let core = crate::cli::analyze_and_export_wav(audio_path, |_| {}).expect("analyze audio");
-        let raw_mat_count = crate::tianjin_merge::count_non_intro_materials(&core.chapters);
-        let parsed = crate::tianjin_merge::parse_exercises_for_mode(
-            &papers[idx].1,
-            raw_mat_count,
-            ExerciseMode::TianjinGaokao,
-        );
-        assert_eq!(parsed.len(), 8, "试卷A should parse into 8 material groups");
-        let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
-        assert_eq!(total_q, 15, "试卷A should have 15 questions");
-        for m in &parsed {
-            for q in &m.questions {
-                assert_eq!(q.options.len(), 3, "Q{} options: {:?}", q.num, q.options);
-            }
-        }
-
-        let merged = crate::tianjin_merge::maybe_merge_tianjin_chapters(
-            &core.chapters,
-            parsed.len(),
-            Some(audio_path),
-            ExerciseMode::TianjinGaokao,
-            raw_mat_count,
-        )
-        .expect("should merge excess materials");
-        assert_eq!(merged.merged, 4);
-        let final_mats: Vec<_> = merged
-            .chapters
-            .iter()
-            .filter(|c| c.is_material() && c.title != INTRO_TITLE)
-            .collect();
-        assert_eq!(final_mats.len(), 8);
-    }
+fn load_ocr_session(
+    env: &ort::environment::Environment,
+    path: &Path,
+    threads: usize,
+    label: &str,
+) -> Result<Session, String> {
+    Session::builder(env)
+        .map_err(|e| format!("创建 OCR {label} SessionBuilder 失败: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("设置 OCR 优化级别失败: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| format!("设置 OCR 线程数失败: {e}"))?
+        .with_inter_threads(1)
+        .map_err(|e| format!("设置 OCR inter 线程失败: {e}"))?
+        .with_parallel_execution(false)
+        .map_err(|e| format!("设置 OCR 并行模式失败: {e}"))?
+        .commit_from_file(path)
+        .map_err(|e| format!("加载 OCR {label} 模型失败: {e}"))
 }
+
+#[cfg(test)]
+#[path = "ocr_tests.rs"]
+mod tests;

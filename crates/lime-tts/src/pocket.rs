@@ -6,13 +6,14 @@ use crate::pocket_state::{
 };
 use crate::pocket_tokenizer::PocketTokenizer;
 use lime_core::{Error, Result};
-use ndarray::{Array2, Array3, ArrayD, Axis};
+use ndarray::{Array2, Array3, ArrayD, ArrayViewD, Axis};
 use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue, SessionOutputs};
 use ort::value::TensorRef;
 use signalsmith_stretch::Stretch;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const POCKET_SAMPLE_RATE: u32 = 24_000;
 const POCKET_TEMPERATURE: f32 = 0.7;
@@ -29,7 +30,7 @@ pub struct PocketEngine {
     bundle: BundleMeta,
     tokenizer: PocketTokenizer,
     bundle_dir: PathBuf,
-    voice_cache: HashMap<String, Vec<(String, StateTensor)>>,
+    voice_cache: HashMap<String, Arc<[(String, StateTensor)]>>,
     rng_state: u64,
 }
 
@@ -50,10 +51,18 @@ impl PocketEngine {
         let mimi_dec_path =
             resolve_model_file(bundle_dir, &["mimi_decoder.onnx", "mimi_decoder_int8.onnx"])?;
 
-        let text_conditioner = load_ort_session(env, &text_cond_path, threads, "text_conditioner")?;
-        let flow_lm_main = load_ort_session(env, &flow_main_path, threads, "flow_lm_main")?;
-        let flow_lm_flow = load_ort_session(env, &flow_flow_path, threads, "flow_lm_flow")?;
-        let mimi_decoder = load_ort_session(env, &mimi_dec_path, threads, "mimi_decoder")?;
+        let text_conditioner = load_ort_session(
+            env,
+            &text_cond_path,
+            threads.clamp(1, 6),
+            "text_conditioner",
+        )?;
+        let flow_lm_main =
+            load_ort_session(env, &flow_main_path, threads.clamp(1, 4), "flow_lm_main")?;
+        let flow_lm_flow =
+            load_ort_session(env, &flow_flow_path, threads.clamp(1, 4), "flow_lm_flow")?;
+        let mimi_decoder =
+            load_ort_session(env, &mimi_dec_path, threads.clamp(1, 6), "mimi_decoder")?;
 
         Ok(Self {
             text_conditioner,
@@ -108,13 +117,15 @@ impl PocketEngine {
         }
     }
 
-    fn get_or_load_voice_state(&mut self, voice_id: &str) -> Result<Vec<(String, StateTensor)>> {
+    fn get_or_load_voice_state(&mut self, voice_id: &str) -> Result<Arc<[(String, StateTensor)]>> {
         if let Some(cached) = self.voice_cache.get(voice_id) {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
         let path = resolve_voice_file(&self.bundle_dir, voice_id)?;
-        let state = load_voice_state_from_safetensors(&path, &self.bundle.flow_lm_state_manifest)?;
-        self.voice_cache.insert(voice_id.to_string(), state.clone());
+        let state: Arc<[(String, StateTensor)]> =
+            load_voice_state_from_safetensors(&path, &self.bundle.flow_lm_state_manifest)?.into();
+        self.voice_cache
+            .insert(voice_id.to_string(), Arc::clone(&state));
         Ok(state)
     }
 
@@ -152,16 +163,16 @@ impl PocketEngine {
         // Prefill: 喂入文本条件向量更新 KV cache
         let empty_seq = Array3::<f32>::zeros((1, 0, latent_dim));
         {
-            let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+            let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
                 Vec::with_capacity(state.len() + 2);
             inputs.push((
-                "sequence".to_string(),
+                "sequence",
                 TensorRef::from_array_view(empty_seq.view())
                     .map_err(|e| Error::Tts(format!("包装 empty_seq 失败: {e}")))?
                     .into(),
             ));
             inputs.push((
-                "text_embeddings".to_string(),
+                "text_embeddings",
                 TensorRef::from_array_view(text_emb.view())
                     .map_err(|e| Error::Tts(format!("包装 text_embeddings 失败: {e}")))?
                     .into(),
@@ -189,16 +200,16 @@ impl PocketEngine {
 
         for step in 0..frame_limit {
             let (conditioning, eos_logit) = {
-                let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+                let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
                     Vec::with_capacity(state.len() + 2);
                 inputs.push((
-                    "sequence".to_string(),
+                    "sequence",
                     TensorRef::from_array_view(curr.view())
                         .map_err(|e| Error::Tts(format!("包装 sequence 失败: {e}")))?
                         .into(),
                 ));
                 inputs.push((
-                    "text_embeddings".to_string(),
+                    "text_embeddings",
                     TensorRef::from_array_view(empty_text.view())
                         .map_err(|e| Error::Tts(format!("包装 empty_text 失败: {e}")))?
                         .into(),
@@ -340,10 +351,10 @@ impl PocketEngine {
             let latent_arr = Array3::from_shape_vec((1, chunk.len(), latent_dim), flat)
                 .map_err(|e| Error::Tts(format!("拼接 mimi latent 失败: {e}")))?;
 
-            let mut inputs: Vec<(String, SessionInputValue<'_>)> =
+            let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
                 Vec::with_capacity(mimi_state.len() + 1);
             inputs.push((
-                "latent".to_string(),
+                "latent",
                 TensorRef::from_array_view(latent_arr.view())
                     .map_err(|e| Error::Tts(format!("包装 latent 失败: {e}")))?
                     .into(),
@@ -379,10 +390,12 @@ fn load_ort_session(
         .map_err(|e| Error::Tts(format!("创建 Pocket TTS SessionBuilder 失败: {e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| Error::Tts(format!("设置 ONNX 优化等级失败: {e}")))?
-        .with_intra_threads(threads.clamp(1, 4))
+        .with_intra_threads(threads.max(1))
         .map_err(|e| Error::Tts(format!("设置 ONNX intra 线程失败: {e}")))?
         .with_inter_threads(1)
         .map_err(|e| Error::Tts(format!("设置 ONNX inter 线程失败: {e}")))?
+        .with_parallel_execution(false)
+        .map_err(|e| Error::Tts(format!("设置 ONNX 并行模式失败: {e}")))?
         .commit_from_file(path)
         .map_err(|e| Error::Tts(format!("加载 Pocket TTS {label} 模型失败: {e}")))
 }
@@ -435,7 +448,7 @@ fn resolve_voice_file(bundle_dir: &Path, voice_id: &str) -> Result<PathBuf> {
 
 fn push_state_inputs<'a>(
     state: &'a [(String, StateTensor)],
-    inputs: &mut Vec<(String, SessionInputValue<'a>)>,
+    inputs: &mut Vec<(&'a str, SessionInputValue<'a>)>,
 ) -> Result<()> {
     for (name, tensor) in state {
         let val: SessionInputValue<'a> = match tensor {
@@ -449,9 +462,21 @@ fn push_state_inputs<'a>(
                 .map_err(|e| Error::Tts(format!("包装状态 {name} (bool) 失败: {e}")))?
                 .into(),
         };
-        inputs.push((name.clone(), val));
+        inputs.push((name.as_str(), val));
     }
     Ok(())
+}
+
+fn update_array_in_place<T: Copy>(dst: &mut ArrayD<T>, src: ArrayViewD<'_, T>) {
+    if dst.shape() == src.shape() {
+        if let (Some(dst_slice), Some(src_slice)) = (dst.as_slice_mut(), src.as_slice()) {
+            dst_slice.copy_from_slice(src_slice);
+            return;
+        }
+        dst.assign(&src);
+        return;
+    }
+    *dst = src.to_owned();
 }
 
 fn update_state_from_outputs(
@@ -462,33 +487,27 @@ fn update_state_from_outputs(
 ) -> Result<()> {
     for (idx, entry) in manifest.iter().enumerate() {
         let out_val = &outputs[output_offset + entry.index];
-        state[idx].1 = match entry.dtype.as_str() {
-            "float32" => StateTensor::F32(
-                out_val
-                    .try_extract_array::<f32>()
-                    .map_err(|e| {
-                        Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                    })?
-                    .to_owned(),
-            ),
-            "int64" => StateTensor::I64(
-                out_val
-                    .try_extract_array::<i64>()
-                    .map_err(|e| {
-                        Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                    })?
-                    .to_owned(),
-            ),
-            "bool" => StateTensor::Bool(
-                out_val
-                    .try_extract_array::<bool>()
-                    .map_err(|e| {
-                        Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                    })?
-                    .to_owned(),
-            ),
-            other => return Err(Error::Tts(format!("未知状态输出类型: {other}"))),
-        };
+        match (entry.dtype.as_str(), &mut state[idx].1) {
+            ("float32", StateTensor::F32(dst)) => {
+                let src = out_val.try_extract_array::<f32>().map_err(|e| {
+                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
+                })?;
+                update_array_in_place(dst, src);
+            }
+            ("int64", StateTensor::I64(dst)) => {
+                let src = out_val.try_extract_array::<i64>().map_err(|e| {
+                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
+                })?;
+                update_array_in_place(dst, src);
+            }
+            ("bool", StateTensor::Bool(dst)) => {
+                let src = out_val.try_extract_array::<bool>().map_err(|e| {
+                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
+                })?;
+                update_array_in_place(dst, src);
+            }
+            (other, _) => return Err(Error::Tts(format!("未知或失配状态输出类型: {other}"))),
+        }
     }
     Ok(())
 }

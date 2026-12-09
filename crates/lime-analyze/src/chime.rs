@@ -217,12 +217,19 @@ pub fn median_db(v: &[f32]) -> f32 {
 }
 
 fn median_of(v: &[f32]) -> f32 {
+    let mut scratch = Vec::new();
+    median_of_with_scratch(v, &mut scratch)
+}
+
+fn median_of_with_scratch(v: &[f32], scratch: &mut Vec<f32>) -> f32 {
     if v.is_empty() {
         return -200.0;
     }
-    let mut s: Vec<f32> = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    s[s.len() / 2]
+    scratch.clear();
+    scratch.extend_from_slice(v);
+    let mid = scratch.len() / 2;
+    let (_, med, _) = scratch.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    *med
 }
 
 /// 在一个频带上找"起振 + 高于局部中位 + 单调衰减 [+ 前面静音]"的事件。
@@ -243,12 +250,15 @@ pub fn detect_band(
     let mw = ((params.median_win_s * 1000.0 / dt_ms).round() as usize).max(1);
     let dw = ((params.decay_win_s * 1000.0 / dt_ms).round() as usize).max(1);
     let mut out = Vec::new();
+    let mut median_scratch = Vec::new();
     let mut i = rw;
     while i < env.len() {
         if env[i] - env[i - rw] >= params.rise_db {
             let lo = i.saturating_sub(mw);
             let hi = (i + mw).min(env.len());
-            if env[i] - median_of(&env[lo..hi]) >= params.over_median_db {
+            if env[i] - median_of_with_scratch(&env[lo..hi], &mut median_scratch)
+                >= params.over_median_db
+            {
                 let lim = (i + dw).min(env.len());
                 let seg = &env[i..lim];
                 let peak = seg.iter().copied().fold(f32::MIN, f32::max);
