@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 lime-core = { path = "../lime-core" }
 regex.workspace = true
+realfft.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

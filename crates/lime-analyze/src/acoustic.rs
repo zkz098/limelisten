@@ -2,7 +2,9 @@
 //! 提取 Log-Mel 多频带能量特征，做 CMVN 归一化与首尾静音裁剪后，
 //! 通过带 Sakoe-Chiba 带宽约束的 DTW 计算两段音频的声学相似度 `[0.0, 1.0]`。
 
+use realfft::{RealFftPlanner, RealToComplex};
 use std::f32::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 const FFT_SIZE: usize = 512;
 const NUM_MEL_BANDS: usize = 16;
@@ -12,27 +14,27 @@ const SILENCE_DROP_DB: f32 = 35.0;
 const MIN_ACTIVE_FRAMES: usize = 10;
 const MAX_LEN_RATIO: f32 = 1.40;
 
-/// 单段音频的归一化 Log-Mel 特征序列。
+/// 单段音频的归一化 Log-Mel 特征序列（帧级已做 CMVN 与 L2 单位化）。
 #[derive(Debug, Clone)]
 pub struct LogMelSequence {
-    /// 展平的帧序列：`frames[t * NUM_MEL_BANDS + b]`。
-    frames: Vec<f32>,
-    num_frames: usize,
+    frames: Vec<[f32; NUM_MEL_BANDS]>,
 }
 
 impl LogMelSequence {
     pub fn num_frames(&self) -> usize {
-        self.num_frames
+        self.frames.len()
     }
 }
 
-/// 从单声道 PCM 样本提取裁剪静音并经过 CMVN 归一化的 Log-Mel 特征序列。
+fn real_fft_512_plan() -> &'static Arc<dyn RealToComplex<f32>> {
+    static PLAN: OnceLock<Arc<dyn RealToComplex<f32>>> = OnceLock::new();
+    PLAN.get_or_init(|| RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE))
+}
+
+/// 从单声道 PCM 样本提取裁剪静音并经过 CMVN 与 L2 归一化的 Log-Mel 特征序列。
 pub fn extract_log_mel(samples: &[f32], sample_rate: u32) -> LogMelSequence {
     if samples.is_empty() || sample_rate == 0 {
-        return LogMelSequence {
-            frames: Vec::new(),
-            num_frames: 0,
-        };
+        return LogMelSequence { frames: Vec::new() };
     }
 
     let sr = sample_rate as f32;
@@ -41,21 +43,20 @@ pub fn extract_log_mel(samples: &[f32], sample_rate: u32) -> LogMelSequence {
         .clamp(16.0, FFT_SIZE as f32) as usize;
     let hop_len = ((HOP_MS / 1000.0) * sr).round().max(1.0) as usize;
     if samples.len() < frame_len {
-        return LogMelSequence {
-            frames: Vec::new(),
-            num_frames: 0,
-        };
+        return LogMelSequence { frames: Vec::new() };
     }
 
+    let r2c = real_fft_512_plan();
     let hann = hann_window(frame_len);
     let mel_fb = build_mel_filterbank(sample_rate, FFT_SIZE, NUM_MEL_BANDS);
     let total_frames = (samples.len() - frame_len) / hop_len + 1;
 
-    let mut raw_feats = Vec::with_capacity(total_frames * NUM_MEL_BANDS);
+    let mut raw_feats = Vec::with_capacity(total_frames);
     let mut rms_db = Vec::with_capacity(total_frames);
-    let mut re = vec![0.0f32; FFT_SIZE];
-    let mut im = vec![0.0f32; FFT_SIZE];
-    let mut power = vec![0.0f32; FFT_SIZE / 2 + 1];
+    let mut frame_buf = [0.0f32; FFT_SIZE];
+    let mut spectrum = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
+    let mut power = [0.0f32; FFT_SIZE / 2 + 1];
 
     for t in 0..total_frames {
         let start = t * hop_len;
@@ -63,47 +64,45 @@ pub fn extract_log_mel(samples: &[f32], sample_rate: u32) -> LogMelSequence {
         let mut sum_sq = 0.0f32;
         for (i, (&s, &w)) in slice.iter().zip(hann.iter()).enumerate() {
             sum_sq += s * s;
-            re[i] = s * w;
+            frame_buf[i] = s * w;
         }
-        re[frame_len..FFT_SIZE].fill(0.0);
-        im.fill(0.0);
+        if frame_len < FFT_SIZE {
+            frame_buf[frame_len..FFT_SIZE].fill(0.0);
+        }
 
         let rms = (sum_sq / frame_len as f32).sqrt().max(1e-10);
         rms_db.push(20.0 * rms.log10());
 
-        fft_radix2(&mut re, &mut im);
-        for (k, p) in power.iter_mut().enumerate() {
-            *p = re[k] * re[k] + im[k] * im[k];
+        r2c.process_with_scratch(&mut frame_buf, &mut spectrum, &mut scratch)
+            .expect("realfft 512");
+        for (k, c) in spectrum.iter().enumerate() {
+            power[k] = c.norm_sqr();
         }
 
-        for band in &mel_fb {
+        let mut mel_frame = [0.0f32; NUM_MEL_BANDS];
+        for (b, band) in mel_fb.iter().enumerate() {
             let energy: f32 = band.iter().map(|&(bin, w)| power[bin] * w).sum();
-            raw_feats.push((energy + 1e-6).ln());
+            mel_frame[b] = (energy + 1e-6).ln();
         }
+        raw_feats.push(mel_frame);
     }
 
     let (first, last) = trim_silence_range(&rms_db);
     if last <= first || (last - first) < MIN_ACTIVE_FRAMES {
-        return LogMelSequence {
-            frames: Vec::new(),
-            num_frames: 0,
-        };
+        return LogMelSequence { frames: Vec::new() };
     }
 
-    let active_frames = last - first;
-    let mut trimmed = raw_feats[first * NUM_MEL_BANDS..last * NUM_MEL_BANDS].to_vec();
-    apply_cmvn(&mut trimmed, active_frames, NUM_MEL_BANDS);
+    let mut trimmed = raw_feats[first..last].to_vec();
+    apply_cmvn(&mut trimmed);
+    normalize_frames_l2(&mut trimmed);
 
-    LogMelSequence {
-        frames: trimmed,
-        num_frames: active_frames,
-    }
+    LogMelSequence { frames: trimmed }
 }
 
 /// 计算两段 Log-Mel 特征序列的带约束 DTW 余弦相似度 `[0.0, 1.0]`。
 pub fn log_mel_dtw_similarity(a: &LogMelSequence, b: &LogMelSequence) -> f32 {
-    let n = a.num_frames;
-    let m = b.num_frames;
+    let n = a.num_frames();
+    let m = b.num_frames();
     if n < MIN_ACTIVE_FRAMES || m < MIN_ACTIVE_FRAMES {
         return 0.0;
     }
@@ -117,23 +116,29 @@ pub fn log_mel_dtw_similarity(a: &LogMelSequence, b: &LogMelSequence) -> f32 {
     let mut prev = vec![inf; m + 1];
     let mut curr = vec![inf; m + 1];
     prev[0] = 0.0;
+    let mut prev_dirty = (0usize, 0usize);
+    let mut curr_dirty = (1usize, 0usize);
 
     for i in 1..=n {
-        curr.fill(inf);
+        if curr_dirty.0 <= curr_dirty.1 {
+            curr[curr_dirty.0..=curr_dirty.1].fill(inf);
+        }
         let j_center = (i * m) / n;
         let j_lo = j_center.saturating_sub(band).max(1);
         let j_hi = (j_center + band).min(m);
-        let va = &a.frames[(i - 1) * NUM_MEL_BANDS..i * NUM_MEL_BANDS];
+        let va = &a.frames[i - 1];
 
         for j in j_lo..=j_hi {
-            let vb = &b.frames[(j - 1) * NUM_MEL_BANDS..j * NUM_MEL_BANDS];
-            let d = cosine_distance(va, vb);
+            let vb = &b.frames[j - 1];
+            let d = cosine_distance_unit(va, vb);
             let diag = prev[j - 1] + 2.0 * d;
             let up = prev[j] + d;
             let left = curr[j - 1] + d;
             curr[j] = diag.min(up).min(left);
         }
+        curr_dirty = (j_lo, j_hi);
         std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(&mut prev_dirty, &mut curr_dirty);
     }
 
     let total_cost = prev[m];
@@ -144,21 +149,13 @@ pub fn log_mel_dtw_similarity(a: &LogMelSequence, b: &LogMelSequence) -> f32 {
     (1.0 - avg_dist).clamp(0.0, 1.0)
 }
 
-fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
+#[inline(always)]
+fn cosine_distance_unit(a: &[f32; NUM_MEL_BANDS], b: &[f32; NUM_MEL_BANDS]) -> f32 {
     let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    for k in 0..NUM_MEL_BANDS {
+        dot += a[k] * b[k];
     }
-    let denom = (na * nb).sqrt();
-    if denom < 1e-8 {
-        1.0
-    } else {
-        (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0)
-    }
+    1.0 - dot.clamp(-1.0, 1.0)
 }
 
 fn trim_silence_range(rms_db: &[f32]) -> (usize, usize) {
@@ -178,26 +175,51 @@ fn trim_silence_range(rms_db: &[f32]) -> (usize, usize) {
     (first, last)
 }
 
-fn apply_cmvn(feats: &mut [f32], num_frames: usize, dims: usize) {
+fn apply_cmvn(feats: &mut [[f32; NUM_MEL_BANDS]]) {
+    let num_frames = feats.len();
     if num_frames == 0 {
         return;
     }
     let n = num_frames as f32;
-    for d in 0..dims {
-        let mut sum = 0.0f32;
-        for t in 0..num_frames {
-            sum += feats[t * dims + d];
+    let mut mean = [0.0f32; NUM_MEL_BANDS];
+    for f in feats.iter() {
+        for (m, &v) in mean.iter_mut().zip(f.iter()) {
+            *m += v;
         }
-        let mean = sum / n;
-        let mut var_sum = 0.0f32;
-        for t in 0..num_frames {
-            let diff = feats[t * dims + d] - mean;
-            var_sum += diff * diff;
+    }
+    for m in &mut mean {
+        *m /= n;
+    }
+
+    let mut var = [0.0f32; NUM_MEL_BANDS];
+    for f in feats.iter() {
+        for ((vr, &v), &m) in var.iter_mut().zip(f.iter()).zip(mean.iter()) {
+            let diff = v - m;
+            *vr += diff * diff;
         }
-        let std = (var_sum / n).sqrt().max(1e-6);
-        for t in 0..num_frames {
-            let idx = t * dims + d;
-            feats[idx] = (feats[idx] - mean) / std;
+    }
+    let mut inv_std = [0.0f32; NUM_MEL_BANDS];
+    for (dst, &vr) in inv_std.iter_mut().zip(var.iter()) {
+        *dst = (vr / n).sqrt().max(1e-6).recip();
+    }
+
+    for f in feats.iter_mut() {
+        for ((v, &m), &is) in f.iter_mut().zip(mean.iter()).zip(inv_std.iter()) {
+            *v = (*v - m) * is;
+        }
+    }
+}
+
+fn normalize_frames_l2(feats: &mut [[f32; NUM_MEL_BANDS]]) {
+    for f in feats.iter_mut() {
+        let norm_sq: f32 = f.iter().map(|&x| x * x).sum();
+        if norm_sq < 1e-8 {
+            f.fill(0.0);
+        } else {
+            let inv = norm_sq.sqrt().recip();
+            for x in f.iter_mut() {
+                *x *= inv;
+            }
         }
     }
 }
@@ -263,50 +285,6 @@ fn build_mel_filterbank(
             weights
         })
         .collect()
-}
-
-/// 原地基-2 Cooley-Tukey FFT（要求 `re.len() == im.len()` 且为 2 的幂）。
-fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let angle = -2.0 * PI / (len as f32);
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
-        for start in (0..n).step_by(len) {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
-            for k in 0..half {
-                let u = start + k;
-                let v = u + half;
-                let t_re = re[v] * w_re - im[v] * w_im;
-                let t_im = re[v] * w_im + im[v] * w_re;
-                re[v] = re[u] - t_re;
-                im[v] = im[u] - t_im;
-                re[u] += t_re;
-                im[u] += t_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-            }
-        }
-        len <<= 1;
-    }
 }
 
 #[cfg(test)]
@@ -379,6 +357,46 @@ mod tests {
         assert!(
             sim < 0.55,
             "expected low similarity for different patterns, got {sim}"
+        );
+    }
+
+    #[test]
+    fn real_fft_512_power_matches_naive_dft() {
+        let mut input = [0.0f32; FFT_SIZE];
+        for (n, slot) in input.iter_mut().enumerate() {
+            let t = n as f32 / FFT_SIZE as f32;
+            *slot = 0.7 * (2.0 * PI * 7.0 * t).sin()
+                + 0.4 * (2.0 * PI * 31.5 * t).cos()
+                + 0.15 * ((n as f32 * 0.37).sin());
+        }
+
+        let r2c = real_fft_512_plan();
+        let mut buf = input;
+        let mut spectrum = r2c.make_output_vec();
+        let mut scratch = r2c.make_scratch_vec();
+        r2c.process_with_scratch(&mut buf, &mut spectrum, &mut scratch)
+            .expect("realfft 512");
+
+        let mut max_rel_err = 0.0f32;
+        for (k, c) in spectrum.iter().enumerate() {
+            let got = c.norm_sqr();
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (n, &x) in input.iter().enumerate() {
+                let angle =
+                    -2.0 * std::f64::consts::PI * (k as f64) * (n as f64) / (FFT_SIZE as f64);
+                re += (x as f64) * angle.cos();
+                im += (x as f64) * angle.sin();
+            }
+            let expected = (re * re + im * im) as f32;
+            let rel_err = (got - expected).abs() / expected.max(1.0);
+            if rel_err > max_rel_err {
+                max_rel_err = rel_err;
+            }
+        }
+        assert!(
+            max_rel_err < 1e-5,
+            "real_fft_512_power max rel error {max_rel_err} exceeds 1e-5"
         );
     }
 }

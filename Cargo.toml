@@ -35,6 +35,7 @@ quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
 ndarray = "0.17"
+realfft = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [profile.release]
