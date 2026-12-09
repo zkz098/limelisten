@@ -198,6 +198,12 @@ impl BandEnvelopeAccumulator {
                 self.env.push((10.0 * (ms + 1e-20).log10()) as f32);
                 self.acc = 0.0;
                 self.fill = 0;
+                if self.bp.z1.abs() < 1e-15 {
+                    self.bp.z1 = 0.0;
+                }
+                if self.bp.z2.abs() < 1e-15 {
+                    self.bp.z2 = 0.0;
+                }
             }
         }
     }
