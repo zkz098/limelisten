@@ -13,11 +13,13 @@
 
 use lime_analyze::{Anchor, AnchorKind};
 use lime_core::{Error, Result, Word};
+use regex::Regex;
+use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct WhisperCli {
@@ -247,36 +249,43 @@ fn parse_progress(line: &str) -> Option<f32> {
     num.parse::<f32>().ok().map(|p| p / 100.0)
 }
 
+#[derive(Deserialize)]
+struct WhisperTranscript {
+    transcription: Vec<WhisperItem>,
+}
+
+#[derive(Deserialize)]
+struct WhisperItem {
+    #[serde(default)]
+    offsets: WhisperOffsets,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Default, Deserialize)]
+struct WhisperOffsets {
+    #[serde(default)]
+    from: u64,
+    #[serde(default)]
+    to: Option<u64>,
+}
+
 /// 解析 whisper.cpp `-oj` 输出（顶层 `transcription` 数组，`offsets` 为毫秒）。
 pub fn parse_words_json(raw: &str) -> Result<Vec<Word>> {
-    let v: serde_json::Value =
+    let parsed: WhisperTranscript =
         serde_json::from_str(raw).map_err(|e| Error::Asr(format!("json: {e}")))?;
-    let arr = v
-        .get("transcription")
-        .and_then(|t| t.as_array())
-        .ok_or_else(|| Error::Asr("missing `transcription`".into()))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let from = item
-            .pointer("/offsets/from")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        let to = item
-            .pointer("/offsets/to")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(from);
-        let text = item
-            .get("text")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        out.push(Word {
-            start_ms: from,
-            end_ms: to,
-            text,
-        });
-    }
-    Ok(out)
+    Ok(parsed
+        .transcription
+        .into_iter()
+        .map(|item| {
+            let from = item.offsets.from;
+            Word {
+                start_ms: from,
+                end_ms: item.offsets.to.unwrap_or(from),
+                text: item.text,
+            }
+        })
+        .collect())
 }
 
 /// 句子重组：标点 + 词间停顿（默认 0.4 s）切句，单句 ≤ max_words / ≤ max_ms。
@@ -318,61 +327,81 @@ pub fn group_sentences(
     out
 }
 
+fn re_material() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(text|unit|lesson|passage)\s*(?:number\s*)?(\d+|[a-d]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
+        )
+        .expect("valid material regex")
+    })
+}
+
+fn re_question() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bquestion\s*(?:number\s*)?(\d+)\b").expect("valid question regex")
+    })
+}
+
+fn re_cn_question() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"第\s*(\d+)\s*题").expect("valid cn question regex"))
+}
+
 /// 语义锚点（**仅作提示/命名**，不作为主依据 —— 主依据是静音结构 + 叮咚检测）。
 /// 注：实测 `(bell chimes)` 是数字静音上的幻觉（GRILLING §2.2），故不在此处采用。
 pub fn anchors_from_words(words: &[Word]) -> Vec<Anchor> {
-    // 备注：念白可能把数字念出来（"Text one"）也可能是数字（"Text 1"）
-    let re_material = regex::Regex::new(
-        r"(?i)\b(text|unit|lesson|passage)\s*(?:number\s*)?(\d+|[a-d]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b",
-    )
-    .ok();
-    let re_question = regex::Regex::new(r"(?i)\bquestion\s*(?:number\s*)?(\d+)\b").ok();
-    let re_cn_question = regex::Regex::new(r"第\s*(\d+)\s*题").ok();
-    let mut out = Vec::new();
-    // 合并连续词文本，处理标签被拆词的情况（"(bell" + "chimes)"）
-    let joined: Vec<(u64, u64, String)> = {
-        let mut v = Vec::new();
-        let mut acc = String::new();
-        let mut start = words.first().map(|w| w.start_ms).unwrap_or(0);
-        for w in words {
+    const MAX_WINDOW_WORDS: usize = 4;
+    const MAX_WORD_GAP_MS: u64 = 1500;
+
+    let entries: Vec<(u64, u64, &str)> = words
+        .iter()
+        .filter_map(|w| {
             let t = w.text.trim();
-            if t.is_empty() {
-                continue;
+            (!t.is_empty()).then_some((w.start_ms, w.end_ms, t))
+        })
+        .collect();
+
+    let re_mat = re_material();
+    let re_q = re_question();
+    let re_cn_q = re_cn_question();
+    let mut out = Vec::new();
+    let mut window = String::with_capacity(64);
+
+    for i in 0..entries.len() {
+        let start_ms = entries[i].0;
+        window.clear();
+        for j in i..(i + MAX_WINDOW_WORDS).min(entries.len()) {
+            if j > i && entries[j].0.saturating_sub(entries[j - 1].1) > MAX_WORD_GAP_MS {
+                break;
             }
-            if acc.is_empty() {
-                start = w.start_ms;
+            if !window.is_empty() {
+                window.push(' ');
             }
-            acc.push_str(t);
-            acc.push(' ');
-            v.push((start, w.end_ms, acc.clone()));
-        }
-        v
-    };
-    for (start, _end, text) in &joined {
-        let lower = text.to_ascii_lowercase();
-        let _ = &lower;
-        if let Some(re) = &re_material {
-            if let Some(c) = re.captures(text) {
+            window.push_str(entries[j].2);
+
+            if let Some(c) = re_mat.captures(&window) {
                 push_unique(
                     &mut out,
                     Anchor {
-                        time_ms: *start,
+                        time_ms: start_ms,
                         kind: AnchorKind::SpokenMaterial,
                         capture: c.get(2).map(|m| m.as_str().to_string()),
                     },
                 );
             }
-        }
-        for re in [&re_question, &re_cn_question].into_iter().flatten() {
-            if let Some(c) = re.captures(text) {
-                push_unique(
-                    &mut out,
-                    Anchor {
-                        time_ms: *start,
-                        kind: AnchorKind::SpokenQuestion,
-                        capture: c.get(1).map(|m| m.as_str().to_string()),
-                    },
-                );
+            for re in [re_q, re_cn_q] {
+                if let Some(c) = re.captures(&window) {
+                    push_unique(
+                        &mut out,
+                        Anchor {
+                            time_ms: start_ms,
+                            kind: AnchorKind::SpokenQuestion,
+                            capture: c.get(1).map(|m| m.as_str().to_string()),
+                        },
+                    );
+                }
             }
         }
     }
@@ -455,5 +484,52 @@ mod tests {
         let t = default_threads();
         assert!(t >= 1, "至少要能跑（1 核机器）");
         assert!(t <= cores, "不能超过可用核数");
+    }
+
+    #[test]
+    fn anchors_from_words_tracks_actual_timestamps_and_splits() {
+        let words = vec![
+            Word {
+                start_ms: 100,
+                end_ms: 400,
+                text: "Hello".into(),
+            },
+            Word {
+                start_ms: 5_000,
+                end_ms: 5_300,
+                text: "Text".into(),
+            },
+            Word {
+                start_ms: 5_350,
+                end_ms: 5_700,
+                text: "2".into(),
+            },
+            Word {
+                start_ms: 12_000,
+                end_ms: 12_300,
+                text: "Question".into(),
+            },
+            Word {
+                start_ms: 12_350,
+                end_ms: 12_600,
+                text: "5".into(),
+            },
+            Word {
+                start_ms: 20_000,
+                end_ms: 20_400,
+                text: "第3题".into(),
+            },
+        ];
+        let anchors = anchors_from_words(&words);
+        assert_eq!(anchors.len(), 3);
+        assert_eq!(anchors[0].kind, AnchorKind::SpokenMaterial);
+        assert_eq!(anchors[0].time_ms, 5_000);
+        assert_eq!(anchors[0].capture.as_deref(), Some("2"));
+        assert_eq!(anchors[1].kind, AnchorKind::SpokenQuestion);
+        assert_eq!(anchors[1].time_ms, 12_000);
+        assert_eq!(anchors[1].capture.as_deref(), Some("5"));
+        assert_eq!(anchors[2].kind, AnchorKind::SpokenQuestion);
+        assert_eq!(anchors[2].time_ms, 20_000);
+        assert_eq!(anchors[2].capture.as_deref(), Some("3"));
     }
 }

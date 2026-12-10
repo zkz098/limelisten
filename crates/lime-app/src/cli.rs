@@ -38,7 +38,7 @@ fn downsample_to_mono<'a>(buf: &'a [f32], channels: usize, mono: &'a mut Vec<f32
     mono.clear();
     mono.reserve(buf.len() / channels + 1);
     if channels == 2 {
-        for frame in buf.chunks_exact(2) {
+        for frame in buf.as_chunks::<2>().0 {
             mono.push((frame[0] + frame[1]) * 0.5);
         }
     } else {

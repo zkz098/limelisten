@@ -6,13 +6,77 @@ use lime_core::exercise_ocr::{
     build_pdf_catalog, normalize_ocr_exercise_text, parse_page_range, pick_best_paper_index,
     split_ocr_papers, PdfPaperEntry,
 };
-use lime_core::pdf::{extract_pdf_jpegs, PdfPageImage};
+use lime_core::pdf::{extract_pdf_jpeg_spans, PdfPageSpan};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const MAX_EXERCISE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const PDF_CACHE_MAX_FILES: usize = 200;
 const PDF_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+static CACHED_OCR_ENGINE: Mutex<Option<OcrEngine>> = Mutex::new(None);
+static CACHED_PDF: Mutex<Option<CachedPdf>> = Mutex::new(None);
+
+type CachedPdfData = (String, Arc<Vec<u8>>, Arc<Vec<PdfPageSpan>>);
+
+struct CachedPdf {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    fp: String,
+    bytes: Arc<Vec<u8>>,
+    spans: Arc<Vec<PdfPageSpan>>,
+}
+
+fn with_ocr_engine<R, S: FnMut(&str)>(
+    on_status: &mut S,
+    f: impl FnOnce(&mut OcrEngine, &mut S) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut guard = CACHED_OCR_ENGINE
+        .lock()
+        .map_err(|_| "OCR 引擎锁异常".to_string())?;
+    if guard.is_none() {
+        let loaded = OcrEngine::load_or_download(&mut *on_status)?;
+        *guard = Some(loaded);
+    }
+    let engine = guard.as_mut().expect("OCR engine initialized");
+    f(engine, on_status)
+}
+
+fn load_or_cache_pdf(path: &Path) -> Result<CachedPdfData, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_EXERCISE_FILE_BYTES {
+        return Err("文件过大（超过 64 MB）".into());
+    }
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+    {
+        let guard = CACHED_PDF
+            .lock()
+            .map_err(|_| "PDF 缓存锁异常".to_string())?;
+        if let Some(c) = guard.as_ref() {
+            if c.path == path && c.len == len && c.mtime == mtime {
+                return Ok((c.fp.clone(), Arc::clone(&c.bytes), Arc::clone(&c.spans)));
+            }
+        }
+    }
+    let bytes = Arc::new(std::fs::read(path).map_err(|e| e.to_string())?);
+    let spans = Arc::new(extract_pdf_jpeg_spans(&bytes).map_err(|e| e.to_string())?);
+    let fp = pdf_fingerprint(&bytes);
+    if let Ok(mut guard) = CACHED_PDF.lock() {
+        *guard = Some(CachedPdf {
+            path: path.to_path_buf(),
+            len,
+            mtime,
+            fp: fp.clone(),
+            bytes: Arc::clone(&bytes),
+            spans: Arc::clone(&spans),
+        });
+    }
+    Ok((fp, bytes, spans))
+}
 
 /// 试题文件提取结果：直接文本（单套/Word/指定页码）或按需识别的多套 PDF 目录。
 pub enum LoadedExerciseSource {
@@ -41,16 +105,15 @@ pub fn extract_pdf_text_with_ocr(
     mut on_status: impl FnMut(&str),
 ) -> Result<String, String> {
     on_status("正在提取 PDF 扫描页…");
-    let pages = extract_pdf_jpegs(bytes).map_err(|e| e.to_string())?;
+    let spans = extract_pdf_jpeg_spans(bytes).map_err(|e| e.to_string())?;
     let indices: Vec<usize> = match page_range {
         Some(spec) => {
-            parse_page_range(spec, pages.len())?.unwrap_or_else(|| (0..pages.len()).collect())
+            parse_page_range(spec, spans.len())?.unwrap_or_else(|| (0..spans.len()).collect())
         }
-        None => (0..pages.len()).collect(),
+        None => (0..spans.len()).collect(),
     };
     let fp = pdf_fingerprint(bytes);
-    let mut engine = None;
-    let page_texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, &mut on_status)?;
+    let page_texts = ocr_pages_with_cache(bytes, &spans, &indices, &fp, &mut on_status)?;
     let out: Vec<String> = page_texts
         .into_iter()
         .filter(|t| !t.trim().is_empty())
@@ -69,16 +132,16 @@ pub fn load_exercise_source(
     audio_path: Option<&Path>,
     mut on_status: impl FnMut(&str),
 ) -> Result<LoadedExerciseSource, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_EXERCISE_FILE_BYTES {
-        return Err("文件过大（超过 64 MB）".into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let is_pdf = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     if !is_pdf {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_EXERCISE_FILE_BYTES {
+            return Err("文件过大（超过 64 MB）".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let text = lime_core::docx::extract_docx_text(&bytes).map_err(|e| e.to_string())?;
         if !listening_only {
             return Ok(LoadedExerciseSource::Direct { text, notice: None });
@@ -92,42 +155,39 @@ pub fn load_exercise_source(
         });
     }
 
-    load_pdf_source(path, &bytes, page_range, audio_path, &mut on_status)
+    load_pdf_source(path, page_range, audio_path, &mut on_status)
 }
 
 fn load_pdf_source(
     path: &Path,
-    bytes: &[u8],
     page_range: &str,
     audio_path: Option<&Path>,
     on_status: &mut impl FnMut(&str),
 ) -> Result<LoadedExerciseSource, String> {
     on_status("正在提取 PDF 扫描页…");
-    let pages = extract_pdf_jpegs(bytes).map_err(|e| e.to_string())?;
-    let fp = pdf_fingerprint(bytes);
-    let mut engine: Option<OcrEngine> = None;
+    let (fp, bytes, spans) = load_or_cache_pdf(path)?;
 
-    if let Some(indices) = parse_page_range(page_range, pages.len())? {
-        let texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, on_status)?;
+    if let Some(indices) = parse_page_range(page_range, spans.len())? {
+        let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, on_status)?;
         return finalize_direct_pdf(texts);
     }
-    if pages.len() <= 3 {
-        let indices: Vec<usize> = (0..pages.len()).collect();
-        let texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, on_status)?;
+    if spans.len() <= 3 {
+        let indices: Vec<usize> = (0..spans.len()).collect();
+        let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, on_status)?;
         return finalize_direct_pdf(texts);
     }
 
-    let entries = load_or_scan_catalog(&pages, &fp, &mut engine, on_status)?;
+    let entries = load_or_scan_catalog(&bytes, &spans, &fp, on_status)?;
     if entries.len() < 2 {
-        let indices: Vec<usize> = (0..pages.len()).collect();
-        let texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, on_status)?;
+        let indices: Vec<usize> = (0..spans.len()).collect();
+        let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, on_status)?;
         return finalize_direct_pdf(texts);
     }
 
     let initial_idx = pick_best_catalog_index(&entries, audio_path);
     let entry = &entries[initial_idx];
-    let indices: Vec<usize> = (entry.start_page..=entry.end_page.min(pages.len() - 1)).collect();
-    let texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, on_status)?;
+    let indices: Vec<usize> = (entry.start_page..=entry.end_page.min(spans.len() - 1)).collect();
+    let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, on_status)?;
     let initial_text = extract_single_paper_text(&texts, entry);
     Ok(LoadedExerciseSource::PdfCatalog {
         pdf_path: path.to_path_buf(),
@@ -158,17 +218,14 @@ pub fn load_catalog_paper(
     mut on_status: impl FnMut(&str),
 ) -> Result<String, String> {
     on_status(&format!("正在准备「{}」…", entry.title));
-    let bytes = std::fs::read(pdf_path).map_err(|e| e.to_string())?;
-    let pages = extract_pdf_jpegs(&bytes).map_err(|e| e.to_string())?;
-    if pages.is_empty() {
+    let (fp, bytes, spans) = load_or_cache_pdf(pdf_path)?;
+    if spans.is_empty() {
         return Err("未在 PDF 中检测到扫描页面图像".into());
     }
-    let fp = pdf_fingerprint(&bytes);
-    let start = entry.start_page.min(pages.len() - 1);
-    let end = entry.end_page.min(pages.len() - 1).max(start);
+    let start = entry.start_page.min(spans.len() - 1);
+    let end = entry.end_page.min(spans.len() - 1).max(start);
     let indices: Vec<usize> = (start..=end).collect();
-    let mut engine = None;
-    let texts = ocr_pages_with_cache(&pages, &indices, &fp, &mut engine, &mut on_status)?;
+    let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, &mut on_status)?;
     let text = extract_single_paper_text(&texts, entry);
     if text.trim().is_empty() {
         return Err("未能从所选试卷页中识别出有效文字".into());
@@ -205,40 +262,35 @@ fn extract_single_paper_text(page_texts: &[String], entry: &PdfPaperEntry) -> St
 }
 
 fn load_or_scan_catalog(
-    pages: &[PdfPageImage],
+    bytes: &[u8],
+    spans: &[PdfPageSpan],
     fp: &str,
-    engine_opt: &mut Option<OcrEngine>,
     on_status: &mut impl FnMut(&str),
 ) -> Result<Vec<PdfPaperEntry>, String> {
     let cache_path = pdf_ocr_cache_dir().join(format!("catalog_v1_{fp}.json"));
     if let Ok(raw) = std::fs::read_to_string(&cache_path) {
         if let Ok(cached) = serde_json::from_str::<CatalogCache>(&raw) {
-            if cached.total_pages == pages.len() && !cached.entries.is_empty() {
+            if cached.total_pages == spans.len() && !cached.entries.is_empty() {
                 on_status("已命中本地 PDF 目录缓存");
                 return Ok(cached.entries);
             }
         }
     }
 
-    let engine = match engine_opt.as_mut() {
-        Some(e) => e,
-        None => {
-            let loaded = OcrEngine::load_or_download(&mut *on_status)?;
-            engine_opt.insert(loaded)
-        }
-    };
-    let jpegs: Vec<&[u8]> = pages.iter().map(|p| p.jpeg.as_slice()).collect();
-    let hits = engine.scan_headers_pipelined(&jpegs, |pos, total| {
-        on_status(&format!(
-            "正在快速扫描 PDF 目录（{}/{} 页）…",
-            pos + 1,
-            total
-        ));
+    let jpegs: Vec<&[u8]> = spans.iter().map(|s| &bytes[s.range.clone()]).collect();
+    let hits = with_ocr_engine(on_status, |engine, on_status| {
+        engine.scan_headers_pipelined(&jpegs, |pos, total| {
+            on_status(&format!(
+                "正在快速扫描 PDF 目录（{}/{} 页）…",
+                pos + 1,
+                total
+            ));
+        })
     })?;
     let entries = build_pdf_catalog(&hits);
     if !entries.is_empty() {
         let payload = CatalogCache {
-            total_pages: pages.len(),
+            total_pages: spans.len(),
             entries: entries.clone(),
         };
         if let Ok(json) = serde_json::to_string(&payload) {
@@ -250,10 +302,10 @@ fn load_or_scan_catalog(
 }
 
 fn ocr_pages_with_cache(
-    pages: &[PdfPageImage],
+    bytes: &[u8],
+    spans: &[PdfPageSpan],
     indices: &[usize],
     fp: &str,
-    engine_opt: &mut Option<OcrEngine>,
     on_status: &mut impl FnMut(&str),
 ) -> Result<Vec<String>, String> {
     let cache_dir = pdf_ocr_cache_dir();
@@ -273,25 +325,20 @@ fn ocr_pages_with_cache(
         return Ok(results);
     }
 
-    let engine = match engine_opt.as_mut() {
-        Some(e) => e,
-        None => {
-            let loaded = OcrEngine::load_or_download(&mut *on_status)?;
-            engine_opt.insert(loaded)
-        }
-    };
     let jpegs: Vec<&[u8]> = missing
         .iter()
-        .map(|&(_, page_idx)| pages[page_idx].jpeg.as_slice())
+        .map(|&(_, page_idx)| &bytes[spans[page_idx].range.clone()])
         .collect();
-    let fresh = engine.recognize_jpegs_pipelined(&jpegs, |k, total| {
-        let page_idx = missing[k].1;
-        on_status(&format!(
-            "正在 OCR 识别第 {}/{} 页（PDF 第 {} 页）…",
-            k + 1,
-            total,
-            page_idx + 1
-        ));
+    let fresh = with_ocr_engine(on_status, |engine, on_status| {
+        engine.recognize_jpegs_pipelined(&jpegs, |k, total| {
+            let page_idx = missing[k].1;
+            on_status(&format!(
+                "正在 OCR 识别第 {}/{} 页（PDF 第 {} 页）…",
+                k + 1,
+                total,
+                page_idx + 1
+            ));
+        })
     })?;
 
     for ((pos, page_idx), text) in missing.into_iter().zip(fresh) {

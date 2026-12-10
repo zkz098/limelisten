@@ -6,10 +6,10 @@ use crate::pocket_state::{
 };
 use crate::pocket_tokenizer::PocketTokenizer;
 use lime_core::{Error, Result};
-use ndarray::{Array2, Array3, ArrayD, ArrayViewD, Axis};
+use ndarray::{Array2, Array3, ArrayD, Axis};
 use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue, SessionOutputs};
-use ort::value::TensorRef;
+use ort::value::{DynValue, TensorRef};
 use signalsmith_stretch::Stretch;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ pub struct PocketEngine {
     tokenizer: PocketTokenizer,
     bundle_dir: PathBuf,
     voice_cache: HashMap<String, Arc<[(String, StateTensor)]>>,
+    mimi_base_state: Vec<(String, StateTensor)>,
+    stretcher: Option<Stretch>,
     rng_state: u64,
 }
 
@@ -51,18 +53,42 @@ impl PocketEngine {
         let mimi_dec_path =
             resolve_model_file(bundle_dir, &["mimi_decoder.onnx", "mimi_decoder_int8.onnx"])?;
 
-        let text_conditioner = load_ort_session(
-            env,
-            &text_cond_path,
-            threads.clamp(1, 6),
-            "text_conditioner",
-        )?;
-        let flow_lm_main =
-            load_ort_session(env, &flow_main_path, threads.clamp(1, 4), "flow_lm_main")?;
-        let flow_lm_flow =
-            load_ort_session(env, &flow_flow_path, threads.clamp(1, 4), "flow_lm_flow")?;
-        let mimi_decoder =
-            load_ort_session(env, &mimi_dec_path, threads.clamp(1, 6), "mimi_decoder")?;
+        let (text_conditioner, flow_lm_main, flow_lm_flow, mimi_decoder) =
+            std::thread::scope(|s| -> Result<(Session, Session, Session, Session)> {
+                let h_cond = s.spawn(|| {
+                    load_ort_session(
+                        env,
+                        &text_cond_path,
+                        threads.clamp(1, 6),
+                        "text_conditioner",
+                    )
+                });
+                let h_main = s.spawn(|| {
+                    load_ort_session(env, &flow_main_path, threads.clamp(1, 4), "flow_lm_main")
+                });
+                let h_flow = s.spawn(|| {
+                    load_ort_session(env, &flow_flow_path, threads.clamp(1, 4), "flow_lm_flow")
+                });
+                let h_mimi = s.spawn(|| {
+                    load_ort_session(env, &mimi_dec_path, threads.clamp(1, 6), "mimi_decoder")
+                });
+
+                let text_conditioner = h_cond
+                    .join()
+                    .map_err(|_| Error::Tts("加载 text_conditioner 线程异常".into()))??;
+                let flow_lm_main = h_main
+                    .join()
+                    .map_err(|_| Error::Tts("加载 flow_lm_main 线程异常".into()))??;
+                let flow_lm_flow = h_flow
+                    .join()
+                    .map_err(|_| Error::Tts("加载 flow_lm_flow 线程异常".into()))??;
+                let mimi_decoder = h_mimi
+                    .join()
+                    .map_err(|_| Error::Tts("加载 mimi_decoder 线程异常".into()))??;
+                Ok((text_conditioner, flow_lm_main, flow_lm_flow, mimi_decoder))
+            })?;
+
+        let mimi_base_state = init_state(&bundle.mimi_state_manifest)?;
 
         Ok(Self {
             text_conditioner,
@@ -73,6 +99,8 @@ impl PocketEngine {
             tokenizer,
             bundle_dir: bundle_dir.to_path_buf(),
             voice_cache: HashMap::new(),
+            mimi_base_state,
+            stretcher: None,
             rng_state: 0x5EED_CAFE_BABE_1234,
         })
     }
@@ -110,8 +138,12 @@ impl PocketEngine {
 
         let trimmed = trim_silence(&all_pcm, self.bundle.sample_rate);
         if (speed - 1.0).abs() > 0.02 {
-            let stretched = stretch_mono_pcm(&trimmed, self.bundle.sample_rate, speed);
-            Ok(trim_silence(&stretched, self.bundle.sample_rate))
+            let sr = self.bundle.sample_rate;
+            let stretch = self
+                .stretcher
+                .get_or_insert_with(|| Stretch::preset_default(1, sr));
+            let stretched = stretch_mono_pcm_with(stretch, &trimmed, speed);
+            Ok(trim_silence(&stretched, sr))
         } else {
             Ok(trimmed)
         }
@@ -155,16 +187,15 @@ impl PocketEngine {
         token_ids: &[i64],
         frames_after_eos: usize,
     ) -> Result<Vec<Array3<f32>>> {
-        let mut state = base_state.to_vec();
         let text_emb = self.encode_text_condition(token_ids)?;
         let latent_dim = self.bundle.latent_dim;
         let cond_dim = self.bundle.conditioning_dim;
 
-        // Prefill: 喂入文本条件向量更新 KV cache
+        // Prefill: 直接以只读视图传入音色 base_state，零拷贝生成首轮 ORT 动态 KV Cache 状态
         let empty_seq = Array3::<f32>::zeros((1, 0, latent_dim));
-        {
+        let mut state_vals = {
             let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
-                Vec::with_capacity(state.len() + 2);
+                Vec::with_capacity(base_state.len() + 2);
             inputs.push((
                 "sequence",
                 TensorRef::from_array_view(empty_seq.view())
@@ -177,18 +208,13 @@ impl PocketEngine {
                     .map_err(|e| Error::Tts(format!("包装 text_embeddings 失败: {e}")))?
                     .into(),
             ));
-            push_state_inputs(&state, &mut inputs)?;
+            push_state_inputs(base_state, &mut inputs)?;
             let outputs = self
                 .flow_lm_main
                 .run(inputs)
                 .map_err(|e| Error::Tts(format!("Pocket TTS prefill 推理失败: {e}")))?;
-            update_state_from_outputs(
-                &mut state,
-                &outputs,
-                &self.bundle.flow_lm_state_manifest,
-                2,
-            )?;
-        }
+            extract_dyn_state(outputs, &self.bundle.flow_lm_state_manifest, 2)?
+        };
 
         let est_sec = (token_ids.len() as f32) / 3.0 + 2.0;
         let frame_limit =
@@ -199,9 +225,9 @@ impl PocketEngine {
         let mut latents = Vec::with_capacity(frame_limit);
 
         for step in 0..frame_limit {
-            let (conditioning, eos_logit) = {
+            let (conditioning, eos_logit, next_state) = {
                 let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
-                    Vec::with_capacity(state.len() + 2);
+                    Vec::with_capacity(state_vals.len() + 2);
                 inputs.push((
                     "sequence",
                     TensorRef::from_array_view(curr.view())
@@ -214,7 +240,11 @@ impl PocketEngine {
                         .map_err(|e| Error::Tts(format!("包装 empty_text 失败: {e}")))?
                         .into(),
                 ));
-                push_state_inputs(&state, &mut inputs)?;
+                push_dyn_state_inputs(
+                    &self.bundle.flow_lm_state_manifest,
+                    &state_vals,
+                    &mut inputs,
+                );
                 let outputs = self
                     .flow_lm_main
                     .run(inputs)
@@ -227,14 +257,11 @@ impl PocketEngine {
                     .try_extract_array::<f32>()
                     .map_err(|e| Error::Tts(format!("提取 eos_logit 失败: {e}")))?;
                 let eos = eos_arr.iter().next().copied().unwrap_or(-10.0);
-                update_state_from_outputs(
-                    &mut state,
-                    &outputs,
-                    &self.bundle.flow_lm_state_manifest,
-                    2,
-                )?;
-                (cond, eos)
+                let next_state =
+                    extract_dyn_state(outputs, &self.bundle.flow_lm_state_manifest, 2)?;
+                (cond, eos, next_state)
             };
+            state_vals = next_state;
 
             if eos_logit > EOS_LOGIT_THRESHOLD && eos_step.is_none() {
                 eos_step = Some(step);
@@ -339,9 +366,9 @@ impl PocketEngine {
     }
 
     fn decode_latents(&mut self, latents: &[Array3<f32>]) -> Result<Vec<f32>> {
-        let mut mimi_state = init_state(&self.bundle.mimi_state_manifest)?;
         let latent_dim = self.bundle.latent_dim;
         let mut audio = Vec::with_capacity(latents.len() * 1920);
+        let mut mimi_dyn_state: Option<Vec<DynValue>> = None;
 
         for chunk in latents.chunks(DECODE_CHUNK_FRAMES) {
             let mut flat = Vec::with_capacity(chunk.len() * latent_dim);
@@ -352,14 +379,18 @@ impl PocketEngine {
                 .map_err(|e| Error::Tts(format!("拼接 mimi latent 失败: {e}")))?;
 
             let mut inputs: Vec<(&str, SessionInputValue<'_>)> =
-                Vec::with_capacity(mimi_state.len() + 1);
+                Vec::with_capacity(self.bundle.mimi_state_manifest.len() + 1);
             inputs.push((
                 "latent",
                 TensorRef::from_array_view(latent_arr.view())
                     .map_err(|e| Error::Tts(format!("包装 latent 失败: {e}")))?
                     .into(),
             ));
-            push_state_inputs(&mimi_state, &mut inputs)?;
+            if let Some(dyn_state) = mimi_dyn_state.as_ref() {
+                push_dyn_state_inputs(&self.bundle.mimi_state_manifest, dyn_state, &mut inputs);
+            } else {
+                push_state_inputs(&self.mimi_base_state, &mut inputs)?;
+            }
 
             let outputs = self
                 .mimi_decoder
@@ -369,12 +400,11 @@ impl PocketEngine {
                 .try_extract_array::<f32>()
                 .map_err(|e| Error::Tts(format!("提取 mimi 音频失败: {e}")))?;
             audio.extend(pcm.iter().copied());
-            update_state_from_outputs(
-                &mut mimi_state,
-                &outputs,
+            mimi_dyn_state = Some(extract_dyn_state(
+                outputs,
                 &self.bundle.mimi_state_manifest,
                 1,
-            )?;
+            )?);
         }
         Ok(audio)
     }
@@ -467,49 +497,32 @@ fn push_state_inputs<'a>(
     Ok(())
 }
 
-fn update_array_in_place<T: Copy>(dst: &mut ArrayD<T>, src: ArrayViewD<'_, T>) {
-    if dst.shape() == src.shape() {
-        if let (Some(dst_slice), Some(src_slice)) = (dst.as_slice_mut(), src.as_slice()) {
-            dst_slice.copy_from_slice(src_slice);
-            return;
-        }
-        dst.assign(&src);
-        return;
+fn push_dyn_state_inputs<'a>(
+    manifest: &'a [StateEntry],
+    state: &'a [DynValue],
+    inputs: &mut Vec<(&'a str, SessionInputValue<'a>)>,
+) {
+    for (entry, val) in manifest.iter().zip(state.iter()) {
+        inputs.push((entry.input_name.as_str(), SessionInputValue::from(val)));
     }
-    *dst = src.to_owned();
 }
 
-fn update_state_from_outputs(
-    state: &mut [(String, StateTensor)],
-    outputs: &SessionOutputs<'_>,
+fn extract_dyn_state(
+    outputs: SessionOutputs<'_>,
     manifest: &[StateEntry],
     output_offset: usize,
-) -> Result<()> {
-    for (idx, entry) in manifest.iter().enumerate() {
-        let out_val = &outputs[output_offset + entry.index];
-        match (entry.dtype.as_str(), &mut state[idx].1) {
-            ("float32", StateTensor::F32(dst)) => {
-                let src = out_val.try_extract_array::<f32>().map_err(|e| {
-                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                })?;
-                update_array_in_place(dst, src);
-            }
-            ("int64", StateTensor::I64(dst)) => {
-                let src = out_val.try_extract_array::<i64>().map_err(|e| {
-                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                })?;
-                update_array_in_place(dst, src);
-            }
-            ("bool", StateTensor::Bool(dst)) => {
-                let src = out_val.try_extract_array::<bool>().map_err(|e| {
-                    Error::Tts(format!("提取输出状态 {} 失败: {e}", entry.input_name))
-                })?;
-                update_array_in_place(dst, src);
-            }
-            (other, _) => return Err(Error::Tts(format!("未知或失配状态输出类型: {other}"))),
-        }
+) -> Result<Vec<DynValue>> {
+    let mut raw: Vec<Option<DynValue>> = outputs.into_iter().map(|(_, v)| Some(v)).collect();
+    let mut next = Vec::with_capacity(manifest.len());
+    for entry in manifest {
+        let idx = output_offset + entry.index;
+        let val = raw
+            .get_mut(idx)
+            .and_then(Option::take)
+            .ok_or_else(|| Error::Tts(format!("缺少或重复状态输出 {}", entry.input_name)))?;
+        next.push(val);
     }
-    Ok(())
+    Ok(next)
 }
 
 fn normalize_whitespace(raw: &str) -> String {
@@ -545,12 +558,12 @@ fn prepare_pocket_text(raw: &str, bundle: &BundleMeta) -> (String, usize) {
 }
 
 /// 对 Pocket TTS 输出做变速不变调（前后填充足够静音以避开 signalsmith-stretch 启动瞬态）。
-fn stretch_mono_pcm(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
+fn stretch_mono_pcm_with(stretch: &mut Stretch, samples: &[f32], speed: f32) -> Vec<f32> {
     let speed = speed.clamp(0.5, 2.0);
     if samples.is_empty() || (speed - 1.0).abs() <= 0.02 {
         return samples.to_vec();
     }
-    let mut stretch = Stretch::preset_default(1, sample_rate);
+    stretch.reset();
     stretch.set_transpose_factor(1.0, None);
     let pad = stretch.input_latency() + stretch.output_latency() + 512;
 
@@ -571,6 +584,12 @@ fn stretch_mono_pcm(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
     stretch.flush(&mut tail);
     out.extend_from_slice(&tail);
     out
+}
+
+#[cfg(test)]
+fn stretch_mono_pcm(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
+    let mut stretch = Stretch::preset_default(1, sample_rate);
+    stretch_mono_pcm_with(&mut stretch, samples, speed)
 }
 
 #[cfg(test)]

@@ -9,17 +9,19 @@ use std::sync::OnceLock;
 
 static CMUDICT_ZST: &[u8] = include_bytes!("../assets/cmudict_misaki.zst");
 
-fn dict() -> &'static HashMap<String, String> {
-    static DICT: OnceLock<HashMap<String, String>> = OnceLock::new();
+fn dict() -> &'static HashMap<&'static str, &'static str> {
+    static DICT: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     DICT.get_or_init(|| {
         let mut decoded = String::new();
         if let Ok(mut decoder) = zstd::stream::read::Decoder::new(CMUDICT_ZST) {
             let _ = decoder.read_to_string(&mut decoded);
         }
+        // 单块静态缓冲 + 切片索引，避免 ~25.2 万次小 String 堆分配
+        let text: &'static str = Box::leak(decoded.into_boxed_str());
         let mut map = HashMap::with_capacity(130_000);
-        for line in decoded.lines() {
+        for line in text.lines() {
             if let Some((word, ipa)) = line.split_once('\t') {
-                map.insert(word.to_string(), ipa.to_string());
+                map.insert(word, ipa);
             }
         }
         map
@@ -240,8 +242,8 @@ pub fn word_to_ipa(raw: &str) -> String {
         return String::new();
     }
     let d = dict();
-    if let Some(ipa) = d.get(&word) {
-        return ipa.clone();
+    if let Some(&ipa) = d.get(word.as_str()) {
+        return ipa.to_string();
     }
     if word.contains('-') {
         let parts: Vec<String> = word
@@ -259,24 +261,24 @@ pub fn word_to_ipa(raw: &str) -> String {
     fallback_word_to_ipa(&word)
 }
 
-fn lookup_inflected(word: &str, d: &HashMap<String, String>) -> Option<String> {
+fn lookup_inflected(word: &str, d: &HashMap<&'static str, &'static str>) -> Option<String> {
     if let Some(stem) = word.strip_suffix("'s") {
-        if let Some(base) = d.get(stem) {
+        if let Some(&base) = d.get(stem) {
             return Some(append_s_sound(base));
         }
     }
     if let Some(stem) = word.strip_suffix('s') {
-        if let Some(base) = d.get(stem) {
+        if let Some(&base) = d.get(stem) {
             return Some(append_s_sound(base));
         }
     }
     if let Some(stem) = word.strip_suffix("ed") {
-        if let Some(base) = d.get(stem) {
+        if let Some(&base) = d.get(stem) {
             return Some(append_ed_sound(base));
         }
     }
     if let Some(stem) = word.strip_suffix("ing") {
-        if let Some(base) = d.get(stem) {
+        if let Some(&base) = d.get(stem) {
             return Some(format!("{base}ɪŋ"));
         }
     }

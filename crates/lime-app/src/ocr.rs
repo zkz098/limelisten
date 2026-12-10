@@ -62,12 +62,21 @@ impl OcrEngine {
         Self::load(&dylib, &det_path, &rec_path)
     }
 
-    /// 从已知路径加载引擎。
+    /// 从已知路径加载引擎（并行初始化 Det 与 Rec 模型）。
     pub fn load(dylib_path: &Path, det_path: &Path, rec_path: &Path) -> Result<Self, String> {
         let env = lime_tts::ensure_ort_env(dylib_path).map_err(|e| e.to_string())?;
         let threads = ocr_intra_threads();
-        let det = load_ocr_session(env, det_path, threads, "Det")?;
-        let rec = load_ocr_session(env, rec_path, threads, "Rec")?;
+        let (det, rec) = std::thread::scope(|s| -> Result<(Session, Session), String> {
+            let h_det = s.spawn(|| load_ocr_session(env, det_path, threads, "Det"));
+            let h_rec = s.spawn(|| load_ocr_session(env, rec_path, threads, "Rec"));
+            let det = h_det
+                .join()
+                .map_err(|_| "加载 OCR Det 线程异常".to_string())??;
+            let rec = h_rec
+                .join()
+                .map_err(|_| "加载 OCR Rec 线程异常".to_string())??;
+            Ok((det, rec))
+        })?;
 
         let det_input_name = det
             .inputs()
@@ -477,6 +486,7 @@ fn build_bgr_nchw(rgb: &RgbImage, crop: TextBox, dst_w: u32, dst_h: u32) -> Arra
 fn db_postprocess(prob: &[f32], w: usize, h: usize) -> Vec<TextBox> {
     let dilated = dilate_prob_map(prob, w, h);
     let mut visited = vec![false; w * h];
+    let mut queue = VecDeque::with_capacity(256);
     let mut boxes = Vec::new();
 
     for sy in 0..h {
@@ -485,7 +495,8 @@ fn db_postprocess(prob: &[f32], w: usize, h: usize) -> Vec<TextBox> {
             if !dilated[start] || visited[start] {
                 continue;
             }
-            let (min_x, min_y, max_x, max_y) = bfs_component(&dilated, &mut visited, w, h, sx, sy);
+            let (min_x, min_y, max_x, max_y) =
+                bfs_component(&dilated, &mut visited, &mut queue, w, h, sx, sy);
             let bw = (max_x - min_x + 1) as f32;
             let bh = (max_y - min_y + 1) as f32;
             if bw < 3.0 || bh < 3.0 {
@@ -527,12 +538,13 @@ fn dilate_prob_map(prob: &[f32], w: usize, h: usize) -> Vec<bool> {
 fn bfs_component(
     dilated: &[bool],
     visited: &mut [bool],
+    queue: &mut VecDeque<(usize, usize)>,
     w: usize,
     h: usize,
     sx: usize,
     sy: usize,
 ) -> (usize, usize, usize, usize) {
-    let mut queue = VecDeque::new();
+    queue.clear();
     visited[sy * w + sx] = true;
     queue.push_back((sx, sy));
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (sx, sy, sx, sy);

@@ -74,7 +74,7 @@ fn bench_case(name: &str, dur_s: usize, iters: usize) {
         for pkt in stereo.chunks(packet_samples) {
             let t0 = Instant::now();
             mono.clear();
-            for frame in pkt.chunks_exact(2) {
+            for frame in pkt.as_chunks::<2>().0 {
                 mono.push((frame[0] + frame[1]) * 0.5);
             }
             mono_ns += t0.elapsed().as_nanos();

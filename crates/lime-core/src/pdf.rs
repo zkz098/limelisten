@@ -5,6 +5,14 @@
 
 use thiserror::Error;
 
+/// 提取到的单页扫描图像字节范围（零拷贝索引）。
+#[derive(Debug, Clone)]
+pub struct PdfPageSpan {
+    pub width: u32,
+    pub height: u32,
+    pub range: std::ops::Range<usize>,
+}
+
 /// 提取到的单页扫描图像。
 #[derive(Debug, Clone)]
 pub struct PdfPageImage {
@@ -23,8 +31,8 @@ pub enum PdfError {
 
 const MIN_PAGE_IMAGE_SIDE: u32 = 400;
 
-/// 从 PDF 字节中按顺序提取所有高分辨率（宽高均 >= 400 px）`/DCTDecode` JPEG 图像。
-pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
+/// 从 PDF 字节中按顺序提取所有高分辨率（宽高均 >= 400 px）`/DCTDecode` JPEG 的字节区间（零拷贝）。
+pub fn extract_pdf_jpeg_spans(bytes: &[u8]) -> Result<Vec<PdfPageSpan>, PdfError> {
     if !bytes.starts_with(b"%PDF-") && !bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
         return Err(PdfError::InvalidPdf);
     }
@@ -70,10 +78,10 @@ pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
         }
         let slice = &bytes[data_start..data_end];
         if slice.len() >= 4 && slice[0] == 0xFF && slice[1] == 0xD8 {
-            pages.push(PdfPageImage {
+            pages.push(PdfPageSpan {
                 width,
                 height,
-                jpeg: slice.to_vec(),
+                range: data_start..data_end,
             });
         }
     }
@@ -84,8 +92,38 @@ pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
     Ok(pages)
 }
 
+/// 从 PDF 字节中按顺序提取所有高分辨率（宽高均 >= 400 px）`/DCTDecode` JPEG 图像。
+pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
+    let spans = extract_pdf_jpeg_spans(bytes)?;
+    Ok(spans
+        .into_iter()
+        .map(|s| PdfPageImage {
+            width: s.width,
+            height: s.height,
+            jpeg: bytes[s.range].to_vec(),
+        })
+        .collect())
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let Some(&first) = needle.first() else {
+        return Some(0);
+    };
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return None;
+    }
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let rel = haystack[i..=limit].iter().position(|&b| b == first)?;
+        let idx = i + rel;
+        if &haystack[idx..idx + nlen] == needle {
+            return Some(idx);
+        }
+        i = idx + 1;
+    }
+    None
 }
 
 fn find_dict_start(bytes: &[u8], stream_kw: usize) -> Option<usize> {
@@ -140,5 +178,11 @@ mod tests {
         assert_eq!(pages[0].width, 2116);
         assert_eq!(pages[0].height, 3504);
         assert_eq!(pages[0].jpeg, vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+
+        let spans = extract_pdf_jpeg_spans(&pdf).expect("spans");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].width, 2116);
+        assert_eq!(spans[0].height, 3504);
+        assert_eq!(&pdf[spans[0].range.clone()], pages[0].jpeg.as_slice());
     }
 }

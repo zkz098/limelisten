@@ -6,7 +6,7 @@ use lime_audio::OneShotPlayer;
 use lime_tts::{TtsConfig, TtsService, POCKET_DEFAULT_VOICE_ID};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn is_fatal_tts_error(msg: &str) -> bool {
     lime_tts::is_vc_runtime_error(msg)
@@ -188,31 +188,48 @@ fn ensure_service_and_player(
     player: &mut Option<Arc<OneShotPlayer>>,
     voice_id: &str,
     speed: f32,
+    refresh_paths: bool,
 ) -> Result<(), String> {
-    let dylib = paths::find_onnxruntime_dylib();
-    let pocket_dir = paths::find_pocket_bundle_dir();
-    let model = paths::find_tts_model();
-    let voices = paths::find_tts_voices();
-    let packs = paths::find_limeword_packs();
-    let has_engine =
-        dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
-    if packs.is_empty() && !has_engine {
-        return Err("请先下载带读引擎或导入 .limeword".to_string());
-    }
-    let svc = service.get_or_insert_with(|| {
-        TtsService::new(TtsConfig {
-            dylib_path: dylib.clone(),
-            pocket_dir: pocket_dir.clone(),
-            model_path: model.clone(),
-            voices_path: voices.clone(),
+    let svc = if let Some(svc) = service.as_mut() {
+        if refresh_paths {
+            let dylib = paths::find_onnxruntime_dylib();
+            let pocket_dir = paths::find_pocket_bundle_dir();
+            let model = paths::find_tts_model();
+            let voices = paths::find_tts_voices();
+            let packs = paths::find_limeword_packs();
+            let has_engine =
+                dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
+            if packs.is_empty() && !has_engine {
+                return Err("请先下载带读引擎或导入 .limeword".to_string());
+            }
+            svc.update_pocket_dir(pocket_dir);
+            svc.update_paths(dylib, model, voices);
+            svc.ensure_limeword_packs(&packs);
+        }
+        svc
+    } else {
+        let dylib = paths::find_onnxruntime_dylib();
+        let pocket_dir = paths::find_pocket_bundle_dir();
+        let model = paths::find_tts_model();
+        let voices = paths::find_tts_voices();
+        let packs = paths::find_limeword_packs();
+        let has_engine =
+            dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
+        if packs.is_empty() && !has_engine {
+            return Err("请先下载带读引擎或导入 .limeword".to_string());
+        }
+        let mut created = TtsService::new(TtsConfig {
+            dylib_path: dylib,
+            pocket_dir,
+            model_path: model,
+            voices_path: voices,
             voice_id: voice_id.to_string(),
             speed,
             threads: default_tts_threads(),
-        })
-    });
-    svc.update_pocket_dir(pocket_dir);
-    svc.update_paths(dylib, model, voices);
-    svc.ensure_limeword_packs(&packs);
+        });
+        created.ensure_limeword_packs(&packs);
+        service.insert(created)
+    };
     svc.update_voice(voice_id);
     svc.update_speed(speed);
     if player.as_ref().is_some_and(|p| p.is_failed()) {
@@ -260,7 +277,7 @@ fn handle_speak_once(
             "已暂停（单字带读）".into(),
         );
     }
-    if let Err(msg) = ensure_service_and_player(service, player, voice_id, speed) {
+    if let Err(msg) = ensure_service_and_player(service, player, voice_id, speed, true) {
         push_status(ui_weak, msg);
         return;
     }
@@ -302,6 +319,15 @@ fn apply_cmd(
             session.config = config;
             session.active = !session.words.is_empty();
             session.paused = false;
+            if session.active {
+                let _ = ensure_service_and_player(
+                    service,
+                    player,
+                    &session.config.voice_id,
+                    session.config.speed,
+                    true,
+                );
+            }
         }
         TtsCmd::PauseRead => {
             stop_player(player);
@@ -362,14 +388,41 @@ struct SynthClip<'a> {
     audio_ms: u64,
 }
 
+fn next_prefetch_item(words: &[String], idx: usize, loop_list: bool) -> Option<&str> {
+    if words.len() <= 1 || idx >= words.len() {
+        return None;
+    }
+    let next_idx = if idx + 1 < words.len() {
+        idx + 1
+    } else if loop_list {
+        0
+    } else {
+        return None;
+    };
+    (words[next_idx] != words[idx]).then_some(words[next_idx].as_str())
+}
+
+fn prefetch_next_item(svc: &mut TtsService, next: &str, sentence_mode: bool) {
+    let _ = if sentence_mode {
+        svc.speak_sentence_samples(next)
+    } else {
+        svc.speak_samples(next)
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
 fn play_item_repeats(
     rx: &Receiver<TtsCmd>,
     player: &Option<Arc<OneShotPlayer>>,
+    svc: &mut TtsService,
     clip: SynthClip<'_>,
     repeats: u8,
     preview: &str,
+    next_item: Option<&str>,
+    sentence_mode: bool,
     ui_weak: &slint::Weak<MainWindow>,
-) -> Option<TtsCmd> {
+) -> (Option<TtsCmd>, Instant) {
+    let mut last_started = Instant::now();
     for rep in 0..repeats {
         if repeats > 1 {
             push_wr_status(
@@ -383,21 +436,30 @@ fn play_item_repeats(
                 ),
             );
         }
+        last_started = Instant::now();
         if let Some(p) = player.as_ref() {
             p.play_mono(clip.samples, clip.rate);
         }
-        if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(clip.audio_ms)) {
+        if rep + 1 == repeats {
+            if let Some(next) = next_item {
+                if rx.is_empty() {
+                    prefetch_next_item(svc, next, sentence_mode);
+                }
+            }
+        }
+        let rem_audio = Duration::from_millis(clip.audio_ms).saturating_sub(last_started.elapsed());
+        if let Some(cmd) = wait_or_cmd(rx, rem_audio) {
             stop_player(player);
-            return Some(cmd);
+            return (Some(cmd), last_started);
         }
         if rep + 1 < repeats {
             let gap_ms = (clip.audio_ms / 2 + 250).clamp(300, 700);
             if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(gap_ms)) {
-                return Some(cmd);
+                return (Some(cmd), last_started);
             }
         }
     }
-    None
+    (None, last_started)
 }
 
 fn step_read_session(
@@ -420,8 +482,10 @@ fn step_read_session(
 
     let word = session.words[session.idx].clone();
     let cfg = session.config.clone();
+    let next_word =
+        next_prefetch_item(&session.words, session.idx, cfg.loop_list).map(str::to_owned);
     let preview = preview_item(&word, 36);
-    if let Err(msg) = ensure_service_and_player(service, player, &cfg.voice_id, cfg.speed) {
+    if let Err(msg) = ensure_service_and_player(service, player, &cfg.voice_id, cfg.speed, false) {
         session.active = false;
         push_wr_state(ui_weak, -1, false, false, msg.clone());
         push_status(ui_weak, msg);
@@ -466,9 +530,10 @@ fn step_read_session(
         format!("正在朗读: {preview} ({:.2}s)", audio_ms as f64 / 1000.0),
     );
 
-    if let Some(cmd) = play_item_repeats(
+    let (cmd, play_started) = play_item_repeats(
         rx,
         player,
+        svc,
         SynthClip {
             samples: &samples,
             rate,
@@ -476,8 +541,11 @@ fn step_read_session(
         },
         repeats,
         &preview,
+        next_word.as_deref(),
+        cfg.sentence_mode,
         ui_weak,
-    ) {
+    );
+    if let Some(cmd) = cmd {
         return Some(cmd);
     }
 
@@ -499,7 +567,13 @@ fn step_read_session(
     };
     push_wr_status(ui_weak, pause_msg);
 
-    if let Some(cmd) = wait_or_cmd(rx, Duration::from_millis(pause_ms)) {
+    let rem_pause =
+        Duration::from_millis(audio_ms + pause_ms).saturating_sub(play_started.elapsed());
+    if rem_pause.is_zero() {
+        if let Ok(cmd) = rx.try_recv() {
+            return Some(cmd);
+        }
+    } else if let Some(cmd) = wait_or_cmd(rx, rem_pause) {
         return Some(cmd);
     }
 
@@ -618,5 +692,20 @@ mod tests {
             "长段文本带读需要下载 Kokoro-82M 本地推理引擎"
         ));
         assert!(!super::is_fatal_tts_error("句子中不包含可朗读的英文内容"));
+    }
+
+    #[test]
+    fn next_prefetch_item_handles_advance_loop_and_single_item() {
+        let words = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        assert_eq!(super::next_prefetch_item(&words, 0, false), Some("beta"));
+        assert_eq!(super::next_prefetch_item(&words, 1, false), Some("gamma"));
+        assert_eq!(super::next_prefetch_item(&words, 2, false), None);
+        assert_eq!(super::next_prefetch_item(&words, 2, true), Some("alpha"));
+
+        let single = vec!["only".into()];
+        assert_eq!(super::next_prefetch_item(&single, 0, true), None);
+
+        let dup = vec!["same".into(), "same".into()];
+        assert_eq!(super::next_prefetch_item(&dup, 0, false), None);
     }
 }

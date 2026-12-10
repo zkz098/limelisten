@@ -3004,6 +3004,7 @@ dependencies = [
  "lime-analyze",
  "lime-core",
  "regex",
+ "serde",
  "serde_json",
 ]
 
