@@ -1,10 +1,35 @@
 //! 扫描版试题 OCR 文本后处理：
 //! 1. 修复《听力宝典》等试卷中圆圈题号（`①` / `?` / `0` / 缺失题号）与圆圈选项（`O` / `③` / `@`）；
 //! 2. 解析 PDF 页码范围字符串（如 `"1-3, 5"`）；
-//! 3. 按 `试卷A` / `试卷B` 等标题拆分多套试题。
+//! 3. 按 `试卷A` / `试卷B` 等标题拆分多套试题、生成 PDF 试卷目录并匹配音频文件名。
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::OnceLock;
+
+/// 多套试卷 PDF 的目录条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfPaperEntry {
+    /// 供 UI 展示的标题，如 `"模拟试题1 试卷A (P1-2)"`。
+    pub title: String,
+    /// 用于匹配音频文件名的规范化关键字，如 `"模拟试题1 试卷A"`。
+    pub match_key: String,
+    /// 起始页（0-based，含）。
+    pub start_page: usize,
+    /// 结束页（0-based，含）。
+    pub end_page: usize,
+    /// 试卷内小标记，如 `"试卷A"` / `"试卷B"`。
+    pub paper_marker: String,
+}
+
+/// 单页轻量级标题扫描命中的文本行及纵向相对位置。
+#[derive(Debug, Clone)]
+pub struct PageHeaderHit {
+    pub text: String,
+    /// 文本框纵向中心在页面高度中的比例 `[0.0, 1.0]`。
+    pub y_ratio: f32,
+}
 
 /// 解析用户输入的页码范围（1-based，如 `"1-3, 5"`），返回去重排序后的 0-based 页码下标。
 /// 空字符串返回 `Ok(None)`（表示全部页面）。
@@ -46,101 +71,455 @@ pub fn parse_page_range(spec: &str, total_pages: usize) -> Result<Option<Vec<usi
     Ok(Some(pages))
 }
 
-/// 按 `试卷A` / `试卷B` 等试卷标题拆分 OCR 文本；若未检测到多套试卷，返回单元素列表。
-pub fn split_ocr_papers(text: &str) -> Vec<(String, String)> {
+fn parse_paper_marker(norm: &str) -> Option<String> {
     static RE_PAPER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_PAPER.get_or_init(|| {
-        Regex::new(r"^(?:试卷\s*[A-Za-zＡ-Ｚ0-9]+|模拟试题\s*\d+(?:\s*试卷\s*[A-Za-zＡ-Ｚ])?)$")
-            .unwrap()
-    });
+    let re = RE_PAPER.get_or_init(|| Regex::new(r"^试卷\s*([A-Za-z0-9]+)$").unwrap());
+    re.captures(norm)
+        .map(|c| format!("试卷{}", c[1].to_ascii_uppercase()))
+}
 
+fn parse_numbered_mock(norm: &str) -> Option<(usize, Option<String>)> {
+    static RE_MOCK: OnceLock<Regex> = OnceLock::new();
+    let re = RE_MOCK
+        .get_or_init(|| Regex::new(r"^模拟试题\s*(\d{1,2})(?:\s*试卷\s*([A-Za-z]))?$").unwrap());
+    let caps = re.captures(norm)?;
+    let num = caps[1].parse::<usize>().ok()?;
+    let paper = caps
+        .get(2)
+        .map(|m| format!("试卷{}", m.as_str().to_ascii_uppercase()));
+    Some((num, paper))
+}
+
+fn parse_standalone_set_num(norm: &str) -> Option<usize> {
+    if !(1..=2).contains(&norm.len()) || !norm.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = norm.parse::<usize>().ok()?;
+    (1..=99).contains(&n).then_some(n)
+}
+
+fn is_exam_title_line(norm: &str) -> bool {
+    norm.contains("高考英语听力模拟试题") || norm.contains("英语听力模拟试题")
+}
+
+fn extract_set_num_from_exam_line(norm: &str) -> Option<usize> {
+    static RE_NUM: OnceLock<Regex> = OnceLock::new();
+    let re = RE_NUM.get_or_init(|| Regex::new(r"(?:^|\D)(\d{1,2})(?:\D|$)").unwrap());
+    let caps = re.captures(norm)?;
+    let n = caps[1].parse::<usize>().ok()?;
+    (1..=99).contains(&n).then_some(n)
+}
+
+fn deduplicate_paper_titles(papers: Vec<(String, Vec<&str>)>) -> Vec<(String, String)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (title, _) in &papers {
+        *counts.entry(title.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    papers
+        .into_iter()
+        .map(|(t, lines)| {
+            let unique_title = if counts.get(&t).copied().unwrap_or(0) > 1 {
+                let idx = seen.entry(t.clone()).or_insert(0);
+                *idx += 1;
+                format!("{t} #{idx}")
+            } else {
+                t
+            };
+            let body = format!("{unique_title}\n{}", lines.join("\n"));
+            (unique_title, body)
+        })
+        .collect()
+}
+
+/// 按 `试卷A` / `试卷B` 等试卷标题拆分 OCR 文本；若检测到多套模拟试题会自动冠以套号（如 `模拟试题1 试卷A`）。
+pub fn split_ocr_papers(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut papers: Vec<(String, Vec<&str>)> = Vec::new();
     let mut cur_title: Option<String> = None;
     let mut cur_lines: Vec<&str> = Vec::new();
+    let mut cur_set: Option<usize> = None;
+    let mut next_auto_set = 1usize;
 
-    for line in text.lines() {
+    for (idx, &line) in lines.iter().enumerate() {
         let norm = normalize_fullwidth_ascii(line.trim());
-        if re.is_match(&norm) {
-            if let Some(title) = cur_title.take() {
-                papers.push((title, std::mem::take(&mut cur_lines)));
-            } else if !cur_lines.is_empty() {
-                // 丢弃第一套试卷前的封面页眉（如「宝典 / 高考英语听力模拟试题」）
-                cur_lines.clear();
-            }
-            cur_title = Some(norm);
-        } else {
-            cur_lines.push(line);
+        if is_exam_title_line(&norm) {
+            let explicit =
+                extract_set_num_from_exam_line(&norm).or_else(|| adjacent_set_num(&lines, idx));
+            let n = explicit.unwrap_or(next_auto_set);
+            cur_set = Some(n);
+            next_auto_set = n + 1;
+            continue;
         }
+        if let Some((num, maybe_paper)) = parse_numbered_mock(&norm) {
+            cur_set = Some(num);
+            next_auto_set = num + 1;
+            let title = match maybe_paper {
+                Some(p) => format!("模拟试题{num} {p}"),
+                None => format!("模拟试题{num}"),
+            };
+            push_paper_section(&mut papers, &mut cur_title, &mut cur_lines, title);
+            continue;
+        }
+        if let Some(marker) = parse_paper_marker(&norm) {
+            let title = match cur_set {
+                Some(n) => format!("模拟试题{n} {marker}"),
+                None => marker,
+            };
+            push_paper_section(&mut papers, &mut cur_title, &mut cur_lines, title);
+            continue;
+        }
+        cur_lines.push(line);
     }
 
     if let Some(title) = cur_title {
         papers.push((title, cur_lines));
     }
-
     if papers.is_empty() {
         return vec![("全部内容".to_string(), text.to_string())];
     }
+    deduplicate_paper_titles(papers)
+}
 
-    papers
-        .into_iter()
-        .map(|(t, lines)| {
-            let body = format!("{t}\n{}", lines.join("\n"));
-            (t, body)
-        })
-        .collect()
+fn adjacent_set_num(lines: &[&str], idx: usize) -> Option<usize> {
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|i| lines.get(i))
+        .map(|s| normalize_fullwidth_ascii(s.trim()))
+        .and_then(|s| parse_standalone_set_num(&s));
+    if prev.is_some() {
+        return prev;
+    }
+    lines
+        .get(idx + 1)
+        .map(|s| normalize_fullwidth_ascii(s.trim()))
+        .and_then(|s| parse_standalone_set_num(&s))
+}
+
+fn push_paper_section<'a>(
+    papers: &mut Vec<(String, Vec<&'a str>)>,
+    cur_title: &mut Option<String>,
+    cur_lines: &mut Vec<&'a str>,
+    new_title: String,
+) {
+    if let Some(title) = cur_title.take() {
+        papers.push((title, std::mem::take(cur_lines)));
+    } else if !cur_lines.is_empty() {
+        cur_lines.clear();
+    }
+    *cur_title = Some(new_title);
+}
+
+/// 根据每页轻量扫描得到的标题候选，构建整本 PDF 的试卷目录（含 0-based 页码范围）。
+pub fn build_pdf_catalog(pages_hits: &[Vec<PageHeaderHit>]) -> Vec<PdfPaperEntry> {
+    let mut entries: Vec<PdfPaperEntry> = Vec::new();
+    let mut cur_set: Option<usize> = None;
+    let mut next_auto_set = 1usize;
+
+    for (page_idx, hits) in pages_hits.iter().enumerate() {
+        let mut sorted: Vec<&PageHeaderHit> = hits.iter().collect();
+        sorted.sort_by(|a, b| a.y_ratio.total_cmp(&b.y_ratio));
+        let exam_y = detect_page_exam_set(&sorted, &mut cur_set, &mut next_auto_set);
+        append_page_catalog_entries(
+            &sorted,
+            page_idx,
+            exam_y,
+            &mut cur_set,
+            &mut next_auto_set,
+            &mut entries,
+        );
+    }
+
+    if let Some(last) = entries.last_mut() {
+        last.end_page = pages_hits.len().saturating_sub(1).max(last.start_page);
+    }
+    finalize_catalog_titles(&mut entries);
+    entries
+}
+
+fn append_page_catalog_entries(
+    sorted: &[&PageHeaderHit],
+    page_idx: usize,
+    exam_y: Option<f32>,
+    cur_set: &mut Option<usize>,
+    next_auto_set: &mut usize,
+    entries: &mut Vec<PdfPaperEntry>,
+) {
+    let mut had_marker = false;
+    for hit in sorted {
+        let norm = normalize_fullwidth_ascii(hit.text.trim());
+        let Some(marker) = parse_paper_marker(&norm) else {
+            continue;
+        };
+        had_marker = true;
+        let starts_near_top =
+            hit.y_ratio < 0.30 || exam_y.is_some_and(|ey| ey < 0.25 && hit.y_ratio < 0.38);
+        close_prev_catalog_entry(entries, page_idx, starts_near_top);
+        let match_key = match *cur_set {
+            Some(n) => format!("模拟试题{n} {marker}"),
+            None => marker.clone(),
+        };
+        entries.push(PdfPaperEntry {
+            title: String::new(),
+            match_key,
+            start_page: page_idx,
+            end_page: page_idx,
+            paper_marker: marker,
+        });
+    }
+    if !had_marker && exam_y.is_none() {
+        append_numbered_mock_entries(sorted, page_idx, cur_set, next_auto_set, entries);
+    }
+}
+
+fn append_numbered_mock_entries(
+    sorted: &[&PageHeaderHit],
+    page_idx: usize,
+    cur_set: &mut Option<usize>,
+    next_auto_set: &mut usize,
+    entries: &mut Vec<PdfPaperEntry>,
+) {
+    for hit in sorted {
+        let norm = normalize_fullwidth_ascii(hit.text.trim());
+        let Some((num, maybe_paper)) = parse_numbered_mock(&norm) else {
+            continue;
+        };
+        *cur_set = Some(num);
+        *next_auto_set = num + 1;
+        close_prev_catalog_entry(entries, page_idx, hit.y_ratio < 0.30);
+        let marker = maybe_paper.unwrap_or_else(|| format!("模拟试题{num}"));
+        let match_key = if marker.starts_with("模拟试题") {
+            marker.clone()
+        } else {
+            format!("模拟试题{num} {marker}")
+        };
+        entries.push(PdfPaperEntry {
+            title: String::new(),
+            match_key,
+            start_page: page_idx,
+            end_page: page_idx,
+            paper_marker: marker,
+        });
+    }
+}
+
+fn detect_page_exam_set(
+    sorted_hits: &[&PageHeaderHit],
+    cur_set: &mut Option<usize>,
+    next_auto_set: &mut usize,
+) -> Option<f32> {
+    let exam_hit = sorted_hits
+        .iter()
+        .find(|h| is_exam_title_line(&normalize_fullwidth_ascii(h.text.trim())))?;
+    let norm = normalize_fullwidth_ascii(exam_hit.text.trim());
+    let explicit = extract_set_num_from_exam_line(&norm).or_else(|| {
+        sorted_hits
+            .iter()
+            .filter(|h| h.y_ratio < 0.25)
+            .find_map(|h| parse_standalone_set_num(&normalize_fullwidth_ascii(h.text.trim())))
+    });
+    let n = explicit.unwrap_or(*next_auto_set);
+    *cur_set = Some(n);
+    *next_auto_set = n + 1;
+    Some(exam_hit.y_ratio)
+}
+
+fn close_prev_catalog_entry(entries: &mut [PdfPaperEntry], page_idx: usize, starts_near_top: bool) {
+    if let Some(prev) = entries.last_mut() {
+        prev.end_page = if starts_near_top {
+            page_idx.saturating_sub(1).max(prev.start_page)
+        } else {
+            page_idx.max(prev.start_page)
+        };
+    }
+}
+
+fn finalize_catalog_titles(entries: &mut [PdfPaperEntry]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entry in entries.iter() {
+        *counts.entry(entry.match_key.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for entry in entries.iter_mut() {
+        if counts.get(&entry.match_key).copied().unwrap_or(0) > 1 {
+            let idx = seen.entry(entry.match_key.clone()).or_insert(0);
+            *idx += 1;
+            entry.match_key = format!("{} #{idx}", entry.match_key);
+        }
+        let page_tag = if entry.start_page == entry.end_page {
+            format!("P{}", entry.start_page + 1)
+        } else {
+            format!("P{}-{}", entry.start_page + 1, entry.end_page + 1)
+        };
+        entry.title = format!("{} ({page_tag})", entry.match_key);
+    }
+}
+
+/// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标（避免 `模拟试题1` 误命中 `模拟试题10`）。
+pub fn pick_best_paper_index(keys: &[&str], audio_name: &str) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let audio_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(audio_name)).to_ascii_lowercase();
+    let audio_set = extract_tagged_number(&audio_norm, "模拟试题");
+    let audio_paper = extract_paper_letter(&audio_norm);
+
+    let mut best_idx = 0usize;
+    let mut best_score = 0u32;
+    for (idx, &raw_key) in keys.iter().enumerate() {
+        let key_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(raw_key)).to_ascii_lowercase();
+        let mut score = 0u32;
+        if contains_with_digit_boundary(&audio_norm, &key_norm) {
+            score = score.max(100);
+        }
+        let key_set = extract_tagged_number(&key_norm, "模拟试题");
+        let key_paper = extract_paper_letter(&key_norm);
+        if let (Some(as_n), Some(ks_n)) = (audio_set, key_set) {
+            if as_n == ks_n {
+                score = score.max(if audio_paper.is_some() && audio_paper == key_paper {
+                    95
+                } else {
+                    60
+                });
+            }
+        } else if audio_paper.is_some() && audio_paper == key_paper {
+            score = score.max(40);
+        }
+        if score == 0 && !key_norm.is_empty() && audio_norm.contains(&key_norm) {
+            score = 20;
+        }
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn collapse_ascii_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn contains_with_digit_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let ends_digit = needle.as_bytes().last().is_some_and(u8::is_ascii_digit);
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let after = abs + needle.len();
+        let next_digit = haystack
+            .as_bytes()
+            .get(after)
+            .is_some_and(u8::is_ascii_digit);
+        if !ends_digit || !next_digit {
+            return true;
+        }
+        start = abs + needle.len().max(1);
+    }
+    false
+}
+
+fn extract_tagged_number(text: &str, prefix: &str) -> Option<usize> {
+    let pos = text.find(prefix)?;
+    let rest = text[pos + prefix.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+fn extract_paper_letter(text: &str) -> Option<char> {
+    let pos = text.find("试卷")?;
+    text[pos + "试卷".len()..]
+        .trim_start()
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+}
+
+struct OcrNormState {
+    expected_q: u32,
+    in_question: bool,
+    next_opt_idx: usize,
+    skipping_footer: bool,
+}
+
+impl OcrNormState {
+    fn new() -> Self {
+        Self {
+            expected_q: 1,
+            in_question: false,
+            next_opt_idx: 0,
+            skipping_footer: false,
+        }
+    }
+
+    fn push_line(&mut self, raw_line: &str, out: &mut Vec<String>) {
+        if raw_line.contains('\x0c') {
+            self.skipping_footer = false;
+        }
+        let cleaned = raw_line.replace('\x0c', "");
+        let line = cleaned.trim();
+        if line.is_empty() {
+            return;
+        }
+        let norm_line = normalize_fullwidth_ascii(line);
+        if is_ocr_footer_heading(&norm_line) {
+            self.skipping_footer = true;
+            self.in_question = false;
+            self.next_opt_idx = 0;
+            return;
+        }
+        let is_heading = is_paper_or_section_heading(&norm_line) || is_exam_title_line(&norm_line);
+        if self.skipping_footer && !is_heading {
+            return;
+        }
+        self.skipping_footer = false;
+        if is_heading {
+            if norm_line.starts_with("试卷") || parse_numbered_mock(&norm_line).is_some() {
+                self.expected_q = 1;
+            }
+            self.in_question = false;
+            self.next_opt_idx = 0;
+            out.push(norm_line);
+            return;
+        }
+        self.push_body_line(norm_line, out);
+    }
+
+    fn push_body_line(&mut self, norm_line: String, out: &mut Vec<String>) {
+        if let Some(stem) = try_parse_question_stem(&norm_line, self.expected_q, self.in_question) {
+            out.push(format!("{}. {stem}", self.expected_q));
+            self.expected_q += 1;
+            self.in_question = true;
+            self.next_opt_idx = 0;
+            return;
+        }
+        if self.in_question && !is_chinese_instruction(&norm_line) {
+            if self.next_opt_idx >= 3 && norm_line.chars().all(|c| c.is_ascii_digit()) {
+                return;
+            }
+            let opts = split_ocr_options(&norm_line, &mut self.next_opt_idx);
+            if !opts.is_empty() {
+                out.push(opts.join("  "));
+                return;
+            }
+        }
+        out.push(norm_line);
+    }
 }
 
 /// 对 OCR 识别出的听力试题文本做启发式修复：
-/// - 截断末尾词汇表（`Useful Words and Phrases` 等）
+/// - 跳过每页末尾词汇表（`Useful Words and Phrases` 等），并在换页符 `\x0c` 或新试卷标题处恢复
 /// - 修复缺失或被误识的圆圈题号（`?`、`①`、`0`、`12`、`9)` 等）
 /// - 将圆圈选项（`O`、`③`、`@`、裸 `A`/`B`/`C` 及合并在一行的三选项）规范为 `A. ... B. ... C. ...`
 pub fn normalize_ocr_exercise_text(raw: &str) -> String {
     let mut out: Vec<String> = Vec::new();
-    let mut expected_q = 1u32;
-    let mut in_question = false;
-    let mut next_opt_idx = 0usize;
-
+    let mut state = OcrNormState::new();
     for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let norm_line = normalize_fullwidth_ascii(line);
-        if is_ocr_footer_heading(&norm_line) {
-            break;
-        }
-        if is_paper_or_section_heading(&norm_line) {
-            if norm_line.starts_with("试卷") {
-                expected_q = 1;
-            }
-            in_question = false;
-            next_opt_idx = 0;
-            out.push(norm_line);
-            continue;
-        }
-
-        if let Some(stem) = try_parse_question_stem(&norm_line, expected_q, in_question) {
-            out.push(format!("{expected_q}. {stem}"));
-            expected_q += 1;
-            in_question = true;
-            next_opt_idx = 0;
-            continue;
-        }
-
-        if in_question && !is_chinese_instruction(&norm_line) {
-            if next_opt_idx >= 3 && norm_line.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let opts = split_ocr_options(&norm_line, &mut next_opt_idx);
-            if !opts.is_empty() {
-                out.push(opts.join("  "));
-                continue;
-            }
-        }
-
-        out.push(norm_line);
+        state.push_line(raw_line, &mut out);
     }
-
     out.join("\n")
 }
 
@@ -156,8 +535,12 @@ fn normalize_fullwidth_ascii(s: &str) -> String {
 }
 
 fn is_ocr_footer_heading(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.starts_with("useful words") || lower.starts_with("words and phrases")
+    let compact: String = line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    compact.starts_with("usefulwords") || compact.starts_with("wordsandphrases")
 }
 
 fn is_paper_or_section_heading(line: &str) -> bool {
@@ -341,5 +724,76 @@ intensity /in'tensoti/ 紧张
         assert_eq!(papers.len(), 2);
         assert_eq!(papers[0].0, "试卷A");
         assert_eq!(papers[1].0, "试卷B");
+    }
+
+    #[test]
+    fn footer_skips_until_page_break_or_next_exam_set() {
+        let raw = "\
+高考英语听力模拟试题
+试卷A
+What is Karen doing?
+A Reading. B Writing. C Running.
+Useful Words and Phrases
+intensity 紧张
+\x0c
+5. What are the speakers talking about?
+A A friend. B A plan. C A gift.
+Useful Words and Phrases
+strategy 策略
+模拟试题
+2
+高考英语听力模拟试题
+试卷 A
+What is the woman doing?
+A Asking the way. B Giving directions. C Running.
+";
+        let fixed = normalize_ocr_exercise_text(raw);
+        assert!(!fixed.contains("intensity"));
+        assert!(!fixed.contains("strategy"));
+        assert!(fixed.contains("2. What are the speakers talking about?"));
+        assert!(fixed.contains("1. What is the woman doing?"));
+
+        let papers = split_ocr_papers(&fixed);
+        assert_eq!(papers.len(), 2);
+        assert_eq!(papers[0].0, "模拟试题1 试卷A");
+        assert_eq!(papers[1].0, "模拟试题2 试卷A");
+    }
+
+    #[test]
+    fn builds_catalog_and_matches_audio_filename_precisely() {
+        let h = |text: &str, y_ratio: f32| PageHeaderHit {
+            text: text.to_string(),
+            y_ratio,
+        };
+        let pages = vec![
+            vec![h("高考英语听力模拟试题", 0.12), h("试卷 A", 0.16)],
+            vec![h("模拟试题", 0.03), h("试卷 B", 0.54)],
+            vec![h("宝典", 0.03)],
+            vec![
+                h("2", 0.08),
+                h("高考英语听力模拟试题", 0.12),
+                h("试卷 A", 0.16),
+            ],
+            vec![h("模拟试题", 0.03), h("试卷 B", 0.52)],
+            vec![h("宝典", 0.03)],
+        ];
+        let catalog = build_pdf_catalog(&pages);
+        assert_eq!(catalog.len(), 4);
+        assert_eq!(catalog[0].title, "模拟试题1 试卷A (P1-2)");
+        assert_eq!((catalog[0].start_page, catalog[0].end_page), (0, 1));
+        assert_eq!(catalog[1].title, "模拟试题1 试卷B (P2-3)");
+        assert_eq!((catalog[1].start_page, catalog[1].end_page), (1, 2));
+        assert_eq!(catalog[2].title, "模拟试题2 试卷A (P4-5)");
+        assert_eq!((catalog[2].start_page, catalog[2].end_page), (3, 4));
+        assert_eq!(catalog[3].title, "模拟试题2 试卷B (P5-6)");
+        assert_eq!((catalog[3].start_page, catalog[3].end_page), (4, 5));
+
+        let keys: Vec<&str> = vec!["模拟试题1 试卷A", "模拟试题1 试卷B", "模拟试题10 试卷A"];
+        assert_eq!(
+            pick_best_paper_index(&keys, "008 模拟试题1 试卷B 英美.mp3"),
+            1
+        );
+        assert_eq!(pick_best_paper_index(&keys, "026 模拟试题10 试卷A.mp3"), 2);
+        assert_eq!(pick_best_paper_index(&keys, "008 模拟试题1 试卷A.mp3"), 0);
     }
 }

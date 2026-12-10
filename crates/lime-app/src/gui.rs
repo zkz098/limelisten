@@ -72,14 +72,12 @@ enum Msg {
     FolderScanned(Vec<ScannedAudio>),
     ExerciseFileLoaded {
         file_name: String,
-        result: Result<ExerciseFileExtract, String>,
+        result: Result<crate::pdf_import::LoadedExerciseSource, String>,
     },
-}
-
-/// DOCX 提取结果（后台线程产出；文本最终填入导入框由用户确认）。
-struct ExerciseFileExtract {
-    text: String,
-    notice: Option<String>,
+    PdfPaperLoaded {
+        idx: usize,
+        result: Result<String, String>,
+    },
 }
 
 /// 文件夹扫描结果（后台线程产出；入库由 UI 线程单事务完成）。
@@ -134,6 +132,7 @@ struct GuiState {
     /// whisper-cli 可用性检查缓存（路径 + mtime + 结果），避免下载进度回调反复起子进程
     whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
     ocr_papers: Vec<(String, String)>,
+    pdf_catalog: Option<(PathBuf, Vec<lime_core::exercise_ocr::PdfPaperEntry>)>,
     transcribe_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -169,6 +168,7 @@ impl Default for GuiState {
             progress_saver: None,
             whisper_check: None,
             ocr_papers: Vec::new(),
+            pdf_catalog: None,
             transcribe_cancel: None,
         }
     }
@@ -1790,46 +1790,20 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
 
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         let tx = tx.clone();
         ui.on_pick_exercise_file(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter("试题文档 (*.docx, *.pdf)", &["docx", "pdf"])
-                .pick_file()
-            else {
-                return;
-            };
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("试题文档")
-                .to_string();
-            let listening_only = ui.get_exercise_listening_only();
-            let page_range = ui.get_exercise_pdf_page_range().to_string();
-            ui.set_exercise_import_error("".into());
-            ui.set_exercise_import_notice("".into());
-            ui.set_exercise_import_loading(true);
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let result =
-                    crate::ocr::extract_exercise_file(&path, &page_range, listening_only, |msg| {
-                        let _ = tx.send(Msg::Status(msg.to_string()));
-                    })
-                    .map(|(text, notice)| ExerciseFileExtract { text, notice });
-                let _ = tx.send(Msg::ExerciseFileLoaded { file_name, result });
-            });
+            handle_pick_exercise_file(&ui, &state, &tx);
         });
     }
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        let tx = tx.clone();
         ui.on_select_ocr_paper(move |idx| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let st = state.borrow();
-            if let Some((_, body)) = st.ocr_papers.get(idx as usize) {
-                ui.set_exercise_ocr_paper_idx(idx);
-                ui.set_exercise_import_text(body.clone().into());
-            }
+            handle_select_ocr_paper(&ui, &state, &tx, idx);
         });
     }
 
@@ -2039,39 +2013,10 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                             }
                         }
                         Msg::ExerciseFileLoaded { file_name, result } => {
-                            ui.set_exercise_import_loading(false);
-                            match result {
-                                Ok(extracted) => {
-                                    let mut st = state.borrow_mut();
-                                    let audio_path = st.path.clone();
-                                    crate::ocr::apply_loaded_exercise_text(
-                                        &ui,
-                                        &mut st.ocr_papers,
-                                        audio_path.as_deref(),
-                                        &file_name,
-                                        extracted.text,
-                                        extracted.notice,
-                                    );
-                                }
-                                Err(e) => {
-                                    ui.set_exercise_import_notice("".into());
-                                    ui.set_exercise_import_error(
-                                        format!("读取 {file_name} 失败：{e}").into(),
-                                    );
-                                    let is_pdf = file_name.to_ascii_lowercase().ends_with(".pdf");
-                                    ui.set_status(
-                                        if is_pdf {
-                                            "PDF 文档读取失败"
-                                        } else {
-                                            "Word 文档读取失败"
-                                        }
-                                        .into(),
-                                    );
-                                    if lime_tts::is_vc_runtime_error(&e) {
-                                        crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
-                                    }
-                                }
-                            }
+                            handle_exercise_file_loaded(&ui, &state, file_name, result);
+                        }
+                        Msg::PdfPaperLoaded { idx, result } => {
+                            handle_pdf_paper_loaded(&ui, &state, idx, result);
                         }
                         Msg::TranscribeDone {
                             path,
@@ -3079,6 +3024,144 @@ fn select_chapter_row(ui: &MainWindow, st: &mut GuiState, idx: i32) {
     if let Some((a, b)) = st.range(idx as usize) {
         apply_range(st, ui, a, b);
         update_exercise_sync(ui, st, a);
+    }
+}
+
+fn handle_pick_exercise_file(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, tx: &Sender<Msg>) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("试题文档 (*.docx, *.pdf)", &["docx", "pdf"])
+        .pick_file()
+    else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("试题文档")
+        .to_string();
+    let listening_only = ui.get_exercise_listening_only();
+    let page_range = ui.get_exercise_pdf_page_range().to_string();
+    let audio_path = state.borrow().path.clone();
+    ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_notice("".into());
+    ui.set_exercise_import_loading(true);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::pdf_import::load_exercise_source(
+            &path,
+            &page_range,
+            listening_only,
+            audio_path.as_deref(),
+            |msg| {
+                let _ = tx.send(Msg::Status(msg.to_string()));
+            },
+        );
+        let _ = tx.send(Msg::ExerciseFileLoaded { file_name, result });
+    });
+}
+
+fn handle_select_ocr_paper(
+    ui: &MainWindow,
+    state: &Rc<RefCell<GuiState>>,
+    tx: &Sender<Msg>,
+    idx: i32,
+) {
+    let Ok(idx_usize) = usize::try_from(idx) else {
+        return;
+    };
+    let st = state.borrow();
+    if let Some((_, body)) = st.ocr_papers.get(idx_usize) {
+        if !body.is_empty() {
+            ui.set_exercise_ocr_paper_idx(idx);
+            ui.set_exercise_import_text(body.clone().into());
+            ui.set_exercise_import_error("".into());
+            return;
+        }
+    }
+    let Some((pdf_path, entries)) = st.pdf_catalog.as_ref() else {
+        return;
+    };
+    let Some(entry) = entries.get(idx_usize).cloned() else {
+        return;
+    };
+    let pdf_path = pdf_path.clone();
+    drop(st);
+
+    ui.set_exercise_ocr_paper_idx(idx);
+    ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_loading(true);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::pdf_import::load_catalog_paper(&pdf_path, &entry, |msg| {
+            let _ = tx.send(Msg::Status(msg.to_string()));
+        });
+        let _ = tx.send(Msg::PdfPaperLoaded {
+            idx: idx_usize,
+            result,
+        });
+    });
+}
+
+fn handle_exercise_file_loaded(
+    ui: &MainWindow,
+    state: &Rc<RefCell<GuiState>>,
+    file_name: String,
+    result: Result<crate::pdf_import::LoadedExerciseSource, String>,
+) {
+    ui.set_exercise_import_loading(false);
+    match result {
+        Ok(loaded) => {
+            let mut st = state.borrow_mut();
+            let audio_path = st.path.clone();
+            let GuiState {
+                ocr_papers,
+                pdf_catalog,
+                ..
+            } = &mut *st;
+            crate::pdf_import::apply_loaded_exercise_source(
+                ui,
+                ocr_papers,
+                pdf_catalog,
+                audio_path.as_deref(),
+                &file_name,
+                loaded,
+            );
+        }
+        Err(e) => {
+            ui.set_exercise_import_notice("".into());
+            ui.set_exercise_import_error(format!("读取 {file_name} 失败：{e}").into());
+            let is_pdf = file_name.to_ascii_lowercase().ends_with(".pdf");
+            ui.set_status(
+                if is_pdf {
+                    "PDF 文档读取失败"
+                } else {
+                    "Word 文档读取失败"
+                }
+                .into(),
+            );
+            if lime_tts::is_vc_runtime_error(&e) {
+                crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
+            }
+        }
+    }
+}
+
+fn handle_pdf_paper_loaded(
+    ui: &MainWindow,
+    state: &Rc<RefCell<GuiState>>,
+    idx: usize,
+    result: Result<String, String>,
+) {
+    ui.set_exercise_import_loading(false);
+    match result {
+        Ok(text) => {
+            let mut st = state.borrow_mut();
+            crate::pdf_import::apply_loaded_catalog_paper(ui, &mut st.ocr_papers, idx, text);
+        }
+        Err(e) => {
+            ui.set_exercise_import_error(format!("识别所选试卷失败：{e}").into());
+            ui.set_status("所选试卷识别失败".into());
+        }
     }
 }
 

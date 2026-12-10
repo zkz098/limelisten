@@ -27,6 +27,8 @@ slint.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
 crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rfd = "0.18"
 sigilup = { version = "0.1.3", features = ["blocking", "self-replace"] }
 

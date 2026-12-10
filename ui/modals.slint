@@ -300,22 +300,47 @@ export component ExerciseModal inherits Rectangle {
                             clicked => { root.listening-only = !root.listening-only; }
                         }
                     }
-                    if root.ocr-papers.length > 1 : HorizontalLayout {
-                        spacing: 6px; alignment: start;
-                        Text { text: "选择试卷"; font-size: 11px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
-                        for name[idx] in root.ocr-papers : Rectangle {
-                            height: 24px; border-radius: 6px;
-                            background: root.ocr-paper-idx == idx ? Theme.primary-soft : Theme.bg-subtle;
+                    if root.ocr-papers.length > 1 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "已识别 " + root.ocr-papers.length + " 套试卷（点击切换，按需识别）";
+                            font-size: 11px; font-weight: 600; color: Theme.text-secondary;
+                        }
+                        Rectangle {
+                            height: min(116px, root.ocr-papers.length * 28px + 8px);
+                            border-radius: 8px;
+                            background: Theme.bg-subtle;
                             border-width: 1px;
-                            border-color: root.ocr-paper-idx == idx ? Theme.primary : Theme.border-normal;
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px;
-                                Text {
-                                    text: name; font-size: 11px; vertical-alignment: center;
-                                    color: root.ocr-paper-idx == idx ? Theme.primary-text : Theme.text-secondary;
+                            border-color: Theme.border-light;
+                            clip: true;
+                            ScrollView {
+                                width: 100%; height: 100%;
+                                VerticalLayout {
+                                    padding: 4px; spacing: 2px;
+                                    for name[idx] in root.ocr-papers : Rectangle {
+                                        height: 26px; border-radius: 6px;
+                                        background: root.ocr-paper-idx == idx
+                                            ? Theme.primary-soft
+                                            : (paper-row-touch.has-hover ? Theme.bg-hover : transparent);
+                                        border-width: root.ocr-paper-idx == idx ? 1px : 0px;
+                                        border-color: Theme.primary;
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px;
+                                            Text {
+                                                text: name; font-size: 11px; vertical-alignment: center;
+                                                font-weight: root.ocr-paper-idx == idx ? 700 : 500;
+                                                color: root.ocr-paper-idx == idx ? Theme.primary-text : Theme.text-secondary;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        paper-row-touch := TouchArea {
+                                            enabled: !root.import-loading;
+                                            mouse-cursor: root.import-loading ? default : pointer;
+                                            clicked => { root.select-ocr-paper(idx); }
+                                        }
+                                    }
                                 }
                             }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.select-ocr-paper(idx); } }
                         }
                     }
                     HorizontalLayout {

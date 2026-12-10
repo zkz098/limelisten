@@ -19,6 +19,7 @@ mod exercise_sync;
 mod gui;
 mod ocr;
 mod paths;
+mod pdf_import;
 mod tianjin_merge;
 mod tts;
 mod tts_session;
@@ -128,8 +129,9 @@ fn main() -> anyhow::Result<()> {
                 .expect("用法: limelisten --ocr-pdf <PDF> [页码范围]");
             let range = args.get(2).map(|s| s.as_str());
             let bytes = std::fs::read(f)?;
-            let text = ocr::extract_pdf_text_with_ocr(&bytes, range, |m| eprintln!("[ocr] {m}"))
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let text =
+                pdf_import::extract_pdf_text_with_ocr(&bytes, range, |m| eprintln!("[ocr] {m}"))
+                    .map_err(|e| anyhow::anyhow!(e))?;
             println!("{text}");
             Ok(())
         }

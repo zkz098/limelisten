@@ -2988,6 +2988,8 @@ dependencies = [
  "ndarray",
  "ort",
  "rfd",
+ "serde",
+ "serde_json",
  "sigilup",
  "slint",
  "slint-build",

@@ -13,7 +13,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const DET_MAX_SIDE: u32 = 1536;
+const DET_MAX_SIDE: u32 = 1024;
+const CATALOG_DET_MAX_SIDE: u32 = 640;
 const DET_THRESH: f32 = 0.30;
 const DET_BOX_THRESH: f32 = 0.50;
 const DET_UNCLIP_RATIO: f32 = 1.60;
@@ -89,40 +90,82 @@ impl OcrEngine {
         })
     }
 
-    /// 识别单页 JPEG 图像中的文字并按阅读顺序拼接为多行文本。
-    pub fn recognize_jpeg(&mut self, jpeg_bytes: &[u8]) -> Result<String, String> {
-        let dyn_img = image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
-            .map_err(|e| format!("解码 PDF 扫描图像失败: {e}"))?;
-        let rgb = dyn_img.to_rgb8();
-        let boxes = self.detect_boxes(&rgb)?;
+    /// 识别已解码 RGB 图像中的文字并按阅读顺序拼接为多行文本。
+    pub fn recognize_rgb(&mut self, rgb: &RgbImage) -> Result<String, String> {
+        let boxes = self.detect_boxes(rgb)?;
         if boxes.is_empty() {
             return Ok(String::new());
         }
         let rows = group_boxes_into_rows(boxes);
-        let row_texts = self.recognize_rows_batched(&rgb, &rows)?;
-        let mut lines = Vec::with_capacity(rows.len());
-        for (row, texts) in rows.iter().zip(row_texts.iter()) {
-            let mut line = String::new();
-            let mut prev_x1: Option<u32> = None;
-            for (b, text) in row.iter().zip(texts.iter()) {
-                if text.is_empty() {
-                    continue;
-                }
-                if let Some(px1) = prev_x1 {
-                    let gap = b.x0.saturating_sub(px1) as f32;
-                    if gap > (b.height() as f32 * 0.35) && !line.ends_with(' ') {
-                        line.push(' ');
-                    }
-                }
-                line.push_str(text);
-                prev_x1 = Some(b.x1);
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_string());
-            }
-        }
+        let row_texts = self.recognize_rows_batched(rgb, &rows)?;
+        let lines: Vec<String> = rows
+            .iter()
+            .zip(row_texts.iter())
+            .filter_map(|(row, texts)| {
+                let line = join_row_text(row, texts);
+                (!line.is_empty()).then_some(line)
+            })
+            .collect();
         Ok(lines.join("\n"))
+    }
+
+    /// 轻量级单页标题扫描：使用低分辨率检测，仅识别顶部区域与居中短标题框。
+    pub fn scan_page_headers(
+        &mut self,
+        rgb: &RgbImage,
+    ) -> Result<Vec<lime_core::exercise_ocr::PageHeaderHit>, String> {
+        let boxes = self.detect_boxes_with_max_side(rgb, CATALOG_DET_MAX_SIDE)?;
+        if boxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let w_f = rgb.width().max(1) as f32;
+        let h_f = rgb.height().max(1) as f32;
+        let candidates: Vec<TextBox> = boxes
+            .into_iter()
+            .filter(|b| {
+                let y_ratio = b.y_center() / h_f;
+                let x_center = (b.x0 + b.x1) as f32 * 0.5 / w_f;
+                let w_ratio = b.width() as f32 / w_f;
+                y_ratio <= 0.28 || ((0.25..=0.75).contains(&x_center) && w_ratio <= 0.45)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = group_boxes_into_rows(candidates);
+        let row_texts = self.recognize_rows_batched(rgb, &rows)?;
+        let mut hits = Vec::with_capacity(rows.len());
+        for (row, texts) in rows.iter().zip(row_texts.iter()) {
+            let text = join_row_text(row, texts);
+            if text.is_empty() {
+                continue;
+            }
+            let y_avg =
+                row.iter().map(|b| b.y_center()).sum::<f32>() / row.len().max(1) as f32 / h_f;
+            hits.push(lime_core::exercise_ocr::PageHeaderHit {
+                text,
+                y_ratio: y_avg,
+            });
+        }
+        Ok(hits)
+    }
+
+    /// 流水线并行解码 JPEG 并顺序执行全页 OCR 识别。
+    pub fn recognize_jpegs_pipelined(
+        &mut self,
+        jpegs: &[&[u8]],
+        on_page: impl FnMut(usize, usize),
+    ) -> Result<Vec<String>, String> {
+        run_pipelined_jpegs(jpegs, on_page, |rgb| self.recognize_rgb(&rgb))
+    }
+
+    /// 流水线并行解码 JPEG 并顺序执行轻量级标题目录扫描。
+    pub fn scan_headers_pipelined(
+        &mut self,
+        jpegs: &[&[u8]],
+        on_page: impl FnMut(usize, usize),
+    ) -> Result<Vec<Vec<lime_core::exercise_ocr::PageHeaderHit>>, String> {
+        run_pipelined_jpegs(jpegs, on_page, |rgb| self.scan_page_headers(&rgb))
     }
 
     fn recognize_rows_batched(
@@ -209,11 +252,19 @@ impl OcrEngine {
     }
 
     fn detect_boxes(&mut self, rgb: &RgbImage) -> Result<Vec<TextBox>, String> {
+        self.detect_boxes_with_max_side(rgb, DET_MAX_SIDE)
+    }
+
+    fn detect_boxes_with_max_side(
+        &mut self,
+        rgb: &RgbImage,
+        max_side_limit: u32,
+    ) -> Result<Vec<TextBox>, String> {
         let orig_w = rgb.width();
         let orig_h = rgb.height();
         let max_side = orig_w.max(orig_h).max(1);
-        let scale = if max_side > DET_MAX_SIDE {
-            DET_MAX_SIDE as f32 / max_side as f32
+        let scale = if max_side > max_side_limit {
+            max_side_limit as f32 / max_side as f32
         } else {
             1.0
         };
@@ -655,118 +706,59 @@ fn extract_ocr_models(archive: &Path, det_dest: &Path, rec_dest: &Path) -> Resul
     }
 }
 
-/// 从扫描版 PDF 字节中逐页提取图像并执行离线 PP-OCRv4 识别与试题文本修复。
-pub fn extract_pdf_text_with_ocr(
-    bytes: &[u8],
-    page_range: Option<&str>,
-    mut on_status: impl FnMut(&str),
-) -> Result<String, String> {
-    on_status("正在提取 PDF 扫描页…");
-    let pages = lime_core::pdf::extract_pdf_jpegs(bytes).map_err(|e| e.to_string())?;
-    let indices: Vec<usize> = match page_range {
-        Some(spec) => lime_core::exercise_ocr::parse_page_range(spec, pages.len())?
-            .unwrap_or_else(|| (0..pages.len()).collect()),
-        None => (0..pages.len()).collect(),
-    };
-    let total = indices.len();
-    let mut engine = OcrEngine::load_or_download(&mut on_status)?;
-    let mut out = Vec::with_capacity(total);
-    for (pos, page_idx) in indices.into_iter().enumerate() {
-        on_status(&format!(
-            "正在 OCR 识别第 {}/{} 页（PDF 第 {} 页）…",
-            pos + 1,
-            total,
-            page_idx + 1
-        ));
-        let text = engine.recognize_jpeg(&pages[page_idx].jpeg)?;
-        if !text.trim().is_empty() {
-            out.push(text);
+fn decode_jpeg_rgb(jpeg_bytes: &[u8]) -> Result<RgbImage, String> {
+    image::load_from_memory_with_format(jpeg_bytes, ImageFormat::Jpeg)
+        .map(|img| img.to_rgb8())
+        .map_err(|e| format!("解码 PDF 扫描图像失败: {e}"))
+}
+
+fn join_row_text(row: &[TextBox], texts: &[String]) -> String {
+    let mut line = String::new();
+    let mut prev_x1: Option<u32> = None;
+    for (b, text) in row.iter().zip(texts.iter()) {
+        if text.is_empty() {
+            continue;
         }
+        if let Some(px1) = prev_x1 {
+            let gap = b.x0.saturating_sub(px1) as f32;
+            if gap > (b.height() as f32 * 0.35) && !line.ends_with(' ') {
+                line.push(' ');
+            }
+        }
+        line.push_str(text);
+        prev_x1 = Some(b.x1);
     }
-    if out.is_empty() {
-        return Err("未能从 PDF 扫描页中识别出有效文字".into());
-    }
-    Ok(lime_core::exercise_ocr::normalize_ocr_exercise_text(
-        &out.join("\n\n"),
-    ))
+    line.trim().to_string()
 }
 
-/// 统一处理 `.docx` / `.pdf` 试题文件提取，并按需截取听力部分。
-pub fn extract_exercise_file(
-    path: &Path,
-    page_range: &str,
-    listening_only: bool,
-    on_status: impl FnMut(&str),
-) -> Result<(String, Option<String>), String> {
-    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err("文件过大（超过 64 MB）".into());
+fn run_pipelined_jpegs<T>(
+    jpegs: &[&[u8]],
+    mut on_page: impl FnMut(usize, usize),
+    mut process: impl FnMut(RgbImage) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let total = jpegs.len();
+    if total == 0 {
+        return Ok(Vec::new());
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let is_pdf = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    let text = if is_pdf {
-        extract_pdf_text_with_ocr(&bytes, Some(page_range), on_status)?
-    } else {
-        lime_core::docx::extract_docx_text(&bytes).map_err(|e| e.to_string())?
-    };
-    if !listening_only || is_pdf {
-        return Ok((text, None));
-    }
-    let section = lime_core::exercise_section::extract_listening_section(&text);
-    let notice = (!section.found)
-        .then(|| "未识别到听力部分标题，已导入全文，请手动检查是否包含阅读题".to_string());
-    Ok((section.text, notice))
-}
-
-/// 根据当前音频文件名自动匹配最可能的试卷下标（如文件名含 `试卷B` 则优先选中）。
-pub fn pick_initial_paper_index(papers: &[(String, String)], audio_path: Option<&Path>) -> usize {
-    let Some(name) = audio_path
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-    else {
-        return 0;
-    };
-    papers
-        .iter()
-        .position(|(title, _)| name.contains(title))
-        .unwrap_or(0)
-}
-
-/// 将提取到的试题文本按试卷拆分并刷新导入弹窗 UI。
-pub fn apply_loaded_exercise_text(
-    ui: &crate::MainWindow,
-    ocr_papers: &mut Vec<(String, String)>,
-    audio_path: Option<&Path>,
-    file_name: &str,
-    text: String,
-    notice: Option<String>,
-) {
-    let papers = lime_core::exercise_ocr::split_ocr_papers(&text);
-    let idx = pick_initial_paper_index(&papers, audio_path);
-    let names: Vec<slint::SharedString> = papers.iter().map(|(t, _)| t.as_str().into()).collect();
-    let shown = papers
-        .get(idx)
-        .map(|p| p.1.as_str())
-        .unwrap_or(&text)
-        .to_string();
-    *ocr_papers = papers;
-
-    ui.set_exercise_ocr_papers(slint::ModelRc::new(slint::VecModel::from(names)));
-    ui.set_exercise_ocr_paper_idx(idx as i32);
-    ui.set_exercise_import_text(shown.into());
-    ui.set_exercise_import_error("".into());
-    let notice = notice.unwrap_or_default();
-    let status = if notice.is_empty() {
-        format!("已读取 {file_name}，请检查提取结果后导入")
-    } else {
-        format!("已读取 {file_name}，但未识别到听力分区，已导入全文")
-    };
-    ui.set_exercise_import_notice(notice.into());
-    ui.set_status(status.into());
+    let (tx, rx) = crossbeam_channel::bounded::<Result<RgbImage, String>>(2);
+    let mut out = Vec::with_capacity(total);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for &bytes in jpegs {
+                if tx.send(decode_jpeg_rgb(bytes)).is_err() {
+                    break;
+                }
+            }
+        });
+        for idx in 0..total {
+            on_page(idx, total);
+            let rgb = rx
+                .recv()
+                .map_err(|_| "后台图像解码线程意外中断".to_string())??;
+            out.push(process(rgb)?);
+        }
+        Ok(out)
+    })
 }
 
 fn load_ocr_session(
