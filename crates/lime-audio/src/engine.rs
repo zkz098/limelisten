@@ -8,11 +8,18 @@
 //! - 暂停 = 丢掉队列 + 记住可听位置；恢复 = seek 回该位置（mp3 帧级精度 ~26 ms）。
 //! - 设备不接受文件采样率时才走线性重采样兜底（本机 WASAPI 接受 44.1k/48k，正常不触发）。
 
+#[path = "engine_helpers.rs"]
+mod helpers;
+
 use crate::decode::Decoder;
 use crate::resample::LinearResampler;
 use crate::stretch::{Stretcher, BLOCK_FRAMES};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use helpers::{
+    normalize_channels, send_block_checked, step_draining_eof, update_pos_and_triggers, DrainStep,
+    SendOutcome, TriggerAction,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -414,9 +421,11 @@ fn worker_loop(
     // 复用的工作缓冲：只在首次到达峰值时分配，稳态下每块不再 malloc/free。
     let mut src_block: Vec<f32> = Vec::new();
     let mut norm: Vec<f32> = Vec::new();
+    let mut resample_pending: Vec<f32> = Vec::new();
     let mut resampled: Vec<f32> = Vec::new();
     let mut free: Vec<Vec<f32>> = Vec::new(); // 回调回收的输出缓冲池
     let mut cmd_buf: Vec<Cmd> = Vec::with_capacity(8);
+    let mut draining_eof = false;
 
     loop {
         // 回收回调用完的输出缓冲（池化复用）
@@ -457,6 +466,7 @@ fn worker_loop(
                 Cmd::Pause => {
                     let audible = shared.pos_ms.load(Relaxed);
                     playing = false;
+                    draining_eof = false;
                     shared.playing.store(false, Relaxed);
                     resume_at = Some(audible);
                     gen += 1;
@@ -465,18 +475,25 @@ fn worker_loop(
                 Cmd::Seek(ms) => {
                     pending_seek = Some(ms);
                     resume_at = None;
+                    draining_eof = false;
                     if !playing {
                         // 暂停态跳转：直接定位并更新显示位置
-                        shared
-                            .pos_ms
-                            .store(ms.min(shared.duration_ms.load(Relaxed)), Relaxed);
+                        shared.pos_ms.store(clamp_target(ms, shared), Relaxed);
                     }
                     gen += 1;
                     shared.gen.store(gen, Relaxed);
                 }
                 Cmd::SetSpeed(s) => {
+                    let old_speed = stretch.speed();
                     stretch.set_speed(s);
                     shared.speed_milli.store((s * 1000.0) as u64, Relaxed);
+                    if playing && (old_speed - s).abs() > 1e-4 {
+                        let audible = shared.pos_ms.load(Relaxed);
+                        pending_seek = Some(audible);
+                        draining_eof = false;
+                        gen += 1;
+                        shared.gen.store(gen, Relaxed);
+                    }
                 }
                 Cmd::Loop { a_ms, b_ms, count } => {
                     shared.loop_a_ms.store(a_ms, Relaxed);
@@ -507,10 +524,11 @@ fn worker_loop(
 
         // ---- 执行挂起的跳转 ----
         if let Some(ms) = pending_seek.take() {
-            let target = ms.min(shared.duration_ms.load(Relaxed));
+            let target = clamp_target(ms, shared);
             dec.seek_ms(target)?;
             stretch.reset();
             skip_out = stretch.warmup_frames();
+            resample_pending.clear();
             if let Some(r) = resampler.as_mut() {
                 *r = LinearResampler::new(src_rate, device_rate, device_channels);
             }
@@ -522,6 +540,34 @@ fn worker_loop(
             shared.pos_ms.store(target, Relaxed);
             shared.eof.store(false, Relaxed);
             shared.finished.store(false, Relaxed);
+            draining_eof = false;
+        }
+
+        // ---- 尾部排空等待：等回调把最后 ~1.3s 队列播完再置 EOF ----
+        if draining_eof {
+            match step_draining_eof(shared, src_fed, rate_scale, stretch.speed(), src_rate) {
+                DrainStep::Disconnected => return Ok(()),
+                DrainStep::Wait => {}
+                DrainStep::Done => {
+                    playing = false;
+                    draining_eof = false;
+                    resume_at = Some(0);
+                }
+                DrainStep::LoopTo(la) => {
+                    pending_seek = Some(la);
+                    draining_eof = false;
+                    gen += 1;
+                    shared.gen.store(gen, Relaxed);
+                }
+                DrainStep::StopAt(stop_at) => {
+                    playing = false;
+                    draining_eof = false;
+                    resume_at = Some(stop_at);
+                    gen += 1;
+                    shared.gen.store(gen, Relaxed);
+                }
+            }
+            continue;
         }
 
         // ---- 解码一块（复用 src_block）----
@@ -535,60 +581,44 @@ fn worker_loop(
 
         let eof = src_block.len() < BLOCK_FRAMES * src_ch;
         if src_block.is_empty() {
-            // 尾部：把变速器内部缓冲吐出来，然后停
+            // 尾部：把变速器内部缓冲吐出来，然后等待队列真正播放完毕
             let tail_frames = stretch.latency_frames().max(BLOCK_FRAMES);
             let mut out = free.pop().unwrap_or_default();
             out.clear();
             out.resize(tail_frames * device_channels, 0.0);
             stretch.flush(&mut out);
-            if matches!(
-                send_block_checked(&tx, shared, gen, out, None),
-                SendOutcome::Disconnected
-            ) {
-                shared.playing.store(false, Relaxed);
-                return Ok(());
+            let tail_out_frames = (out.len() / device_channels) as u64;
+            match send_block_checked(&tx, shared, gen, out, None) {
+                SendOutcome::Sent => {
+                    let produced = shared.out_produced.load(Relaxed) + tail_out_frames;
+                    shared.out_produced.store(produced, Relaxed);
+                    draining_eof = true;
+                }
+                SendOutcome::Aborted => {}
+                SendOutcome::Disconnected => {
+                    shared.playing.store(false, Relaxed);
+                    return Ok(());
+                }
             }
-            shared.eof.store(true, Relaxed);
-            shared.finished.store(true, Relaxed);
-            playing = false;
-            shared.playing.store(false, Relaxed);
-            resume_at = Some(0);
             continue;
         }
 
         // ---- 声道数归一化（单声道 → 设备声道数）----
-        // 声道数已一致时直接借用解码块，避免多余拷贝。
         let frames = src_block.len() / src_ch;
-        norm.clear();
-        let normalized: &[f32] = if src_ch == device_channels {
-            &src_block
-        } else if src_ch == 1 {
-            norm.reserve(frames * device_channels);
-            for &v in src_block.iter().take(frames) {
-                for _ in 0..device_channels {
-                    norm.push(v);
-                }
-            }
-            &norm
-        } else {
-            norm.reserve(frames * device_channels);
-            for f in 0..frames {
-                for c in 0..device_channels {
-                    norm.push(src_block[f * src_ch + c.min(src_ch - 1)]);
-                }
-            }
-            &norm
-        };
+        let normalized = normalize_channels(&src_block, src_ch, device_channels, &mut norm);
 
         // ---- 取一个可复用的输出缓冲 ----
         let mut out = free.pop().unwrap_or_default();
 
-        // ---- 重采样兜底（复用 resampled）----
+        // ---- 重采样兜底（流式保留未消费尾帧，复用 resampled）----
         if let Some(r) = resampler.as_mut() {
-            let out_frames = ((frames as f64) / rate_scale).round() as usize;
-            resampled.clear();
-            resampled.resize(out_frames.max(1) * device_channels, 0.0);
-            r.process(normalized, &mut resampled);
+            r.process_streaming(&mut resample_pending, normalized, &mut resampled);
+            if resampled.is_empty() {
+                src_fed += frames as u64;
+                shared.src_fed.store(src_fed, Relaxed);
+                free.push(out);
+                continue;
+            }
             stretch.process_into(&resampled, &mut out);
         } else {
             stretch.process_into(normalized, &mut out);
@@ -626,40 +656,29 @@ fn worker_loop(
         let produced = shared.out_produced.load(Relaxed) + out_frames as u64;
         shared.out_produced.store(produced, Relaxed);
 
-        // ---- 更新可听位置 ----
-        let consumed = shared.out_consumed.load(Relaxed);
-        let pending_out = produced.saturating_sub(consumed);
-        let pending_src = (pending_out as f64 * rate_scale * stretch.speed() as f64) as u64;
-        let audible_frames = src_fed.saturating_sub(pending_src);
-        let pos_ms = (audible_frames as f64 / src_rate as f64 * 1000.0) as u64;
-        shared.pos_ms.store(pos_ms, Relaxed);
-
-        // ---- A-B 循环 ----
-        let (la, lb, left) = (
-            shared.loop_a_ms.load(Relaxed),
-            shared.loop_b_ms.load(Relaxed),
-            shared.loop_left.load(Relaxed),
-        );
-        if lb > la && left > 0 && pos_ms >= lb {
-            shared.loop_left.store(left - 1, Relaxed);
-            pending_seek = Some(la);
-            gen += 1;
-            shared.gen.store(gen, Relaxed);
-            continue;
-        }
-
-        // ---- 题间自动暂停 ----
-        let stop_at = shared.stop_at_ms.load(Relaxed);
-        if stop_at > 0 && pos_ms >= stop_at {
-            shared.pos_ms.store(stop_at, Relaxed);
-            shared.reached_stop.store(true, Relaxed);
-            shared.stop_at_ms.store(0, Relaxed);
-            playing = false;
-            shared.playing.store(false, Relaxed);
-            resume_at = Some(stop_at);
-            gen += 1;
-            shared.gen.store(gen, Relaxed);
-            continue;
+        // ---- 更新可听位置、A-B 循环与题间自动暂停 ----
+        match update_pos_and_triggers(
+            shared,
+            src_fed,
+            produced,
+            rate_scale,
+            stretch.speed(),
+            src_rate,
+        ) {
+            TriggerAction::LoopTo(la) => {
+                pending_seek = Some(la);
+                gen += 1;
+                shared.gen.store(gen, Relaxed);
+                continue;
+            }
+            TriggerAction::StopAt(stop_at) => {
+                playing = false;
+                resume_at = Some(stop_at);
+                gen += 1;
+                shared.gen.store(gen, Relaxed);
+                continue;
+            }
+            TriggerAction::None => {}
         }
 
         if eof {
@@ -669,44 +688,15 @@ fn worker_loop(
     }
 }
 
-enum SendOutcome {
-    Sent,
-    Aborted,
-    Disconnected,
-}
-
-fn send_block_checked(
-    tx: &Sender<(u64, Vec<f32>)>,
-    shared: &Shared,
-    gen: u64,
-    block: Vec<f32>,
-    mut free: Option<&mut Vec<Vec<f32>>>,
-) -> SendOutcome {
-    let mut b = block;
-    loop {
-        match tx.try_send((gen, b)) {
-            Ok(()) => return SendOutcome::Sent,
-            Err(TrySendError::Full(v)) => {
-                if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
-                    if let Some(pool) = free.as_deref_mut() {
-                        pool.push(v.1);
-                    }
-                    return SendOutcome::Disconnected;
-                }
-                std::thread::sleep(Duration::from_millis(3));
-                if shared.gen.load(Relaxed) != gen {
-                    if let Some(pool) = free.as_deref_mut() {
-                        pool.push(v.1);
-                    }
-                    return SendOutcome::Aborted;
-                }
-                b = v.1;
-            }
-            Err(TrySendError::Disconnected(_)) => return SendOutcome::Disconnected,
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+fn clamp_target(ms: u64, shared: &Shared) -> u64 {
+    let dur = shared.duration_ms.load(Relaxed);
+    if dur > 0 {
+        ms.min(dur)
+    } else {
+        ms
+    }
+}

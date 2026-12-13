@@ -283,8 +283,10 @@ where
     let active_preset: Rc<RefCell<Option<ActivePreset>>> = Rc::new(RefCell::new(None));
 
     let ui_weak = ui.as_weak();
+    let ctrl_parse = ctrl.clone();
     ui.on_wr_parse_input(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
+        ctrl_parse.stop_read_list();
         let items = sync_parsed_entries(&ui);
         ui.set_wr_current_index(-1);
         let unit = if ui.get_wr_sentence_mode() {
@@ -328,6 +330,7 @@ where
     });
 
     let ui_weak = ui.as_weak();
+    let ctrl_imp = ctrl.clone();
     let preset_imp = active_preset.clone();
     ui.on_wr_import_file(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
@@ -339,6 +342,7 @@ where
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
+                ctrl_imp.stop_read_list();
                 clear_preset_ui(&ui, &preset_imp);
                 ui.set_wr_input_text(text.into());
                 let words = sync_parsed_entries(&ui);
@@ -350,6 +354,7 @@ where
     });
 
     let ui_weak = ui.as_weak();
+    let ctrl_ext = ctrl.clone();
     let extract = extract_cb.clone();
     let preset_ext = active_preset.clone();
     ui.on_wr_extract_from_subtitles(move || {
@@ -359,6 +364,7 @@ where
             ui.set_status("当前字幕中没有可提取的英文单词".into());
             return;
         }
+        ctrl_ext.stop_read_list();
         clear_preset_ui(&ui, &preset_ext);
         ui.set_wr_input_text(words.join("\n").into());
         let parsed = sync_parsed_entries(&ui);
@@ -489,32 +495,75 @@ fn wire_playback_callbacks(ui: &MainWindow, ctrl: &TtsController) {
     let ctrl_stop = ctrl.clone();
     ui.on_wr_stop(move || ctrl_stop.stop_read_list());
 
+    let ui_weak = ui.as_weak();
     let ctrl_prev = ctrl.clone();
-    ui.on_wr_prev_word(move || ctrl_prev.prev_read_word());
+    ui.on_wr_prev_word(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            step_word_direction(&ui, &ctrl_prev, -1);
+        }
+    });
 
+    let ui_weak = ui.as_weak();
     let ctrl_next = ctrl.clone();
-    ui.on_wr_next_word(move || ctrl_next.next_read_word());
+    ui.on_wr_next_word(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            step_word_direction(&ui, &ctrl_next, 1);
+        }
+    });
 
     let ui_weak = ui.as_weak();
     let ctrl_jump = ctrl.clone();
     ui.on_wr_jump_to_word(move |idx| {
-        let Some(ui) = ui_weak.upgrade() else { return };
-        if !ensure_tts_for_current_mode(&ui) {
-            return;
-        }
-        if idx < 0 {
-            return;
-        }
-        let target = idx as usize;
-        if ui.get_wr_is_playing() || ui.get_wr_is_paused() {
-            ctrl_jump.jump_read_word(target);
-        } else {
-            let words = current_ui_words(&ui);
-            if target < words.len() {
-                ctrl_jump.start_read_list(words, target, read_config_from_ui(&ui));
-            }
+        if let Some(ui) = ui_weak.upgrade() {
+            jump_to_word(&ui, &ctrl_jump, idx);
         }
     });
+}
+
+fn jump_to_word(ui: &MainWindow, ctrl: &TtsController, idx: i32) {
+    if !ensure_tts_for_current_mode(ui) || idx < 0 {
+        return;
+    }
+    let target = idx as usize;
+    if ui.get_wr_is_playing() || ui.get_wr_is_paused() {
+        ctrl.jump_read_word(target);
+    } else {
+        let words = current_ui_words(ui);
+        if target < words.len() {
+            ctrl.start_read_list(words, target, read_config_from_ui(ui));
+        }
+    }
+}
+
+fn step_word_direction(ui: &MainWindow, ctrl: &TtsController, delta: i32) {
+    if ui.get_wr_is_playing() || ui.get_wr_is_paused() {
+        if delta < 0 {
+            ctrl.prev_read_word();
+        } else {
+            ctrl.next_read_word();
+        }
+        return;
+    }
+    if !ensure_tts_for_current_mode(ui) {
+        return;
+    }
+    let words = current_ui_words(ui);
+    if words.is_empty() {
+        return;
+    }
+    let cur = ui.get_wr_current_index();
+    let target = if delta < 0 {
+        if cur > 0 && (cur as usize) < words.len() {
+            (cur as usize) - 1
+        } else {
+            words.len() - 1
+        }
+    } else if cur >= 0 && (cur as usize + 1) < words.len() {
+        (cur as usize) + 1
+    } else {
+        0
+    };
+    ctrl.start_read_list(words, target, read_config_from_ui(ui));
 }
 
 fn wire_settings_callbacks(ui: &MainWindow, ctrl: &TtsController) {

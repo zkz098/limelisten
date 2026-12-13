@@ -31,7 +31,11 @@ use std::sync::Arc;
 enum Msg {
     Status(String),
     AnalyzeDone(Box<AnalysisCore>),
-    TranscribeProgress(f32),
+    TranscribeProgress {
+        path: PathBuf,
+        progress: f32,
+        status: String,
+    },
     TranscribeDone {
         path: PathBuf,
         sentences: Vec<Sentence>,
@@ -70,11 +74,17 @@ enum Msg {
         msg: String,
     },
     FolderScanned(Vec<ScannedAudio>),
+    ExerciseImportProgress {
+        req_id: u64,
+        text: String,
+    },
     ExerciseFileLoaded {
+        req_id: u64,
         file_name: String,
         result: Result<crate::pdf_import::LoadedExerciseSource, String>,
     },
     PdfPaperLoaded {
+        req_id: u64,
         idx: usize,
         result: Result<String, String>,
     },
@@ -133,6 +143,7 @@ struct GuiState {
     whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
     ocr_papers: Vec<(String, String)>,
     pdf_catalog: Option<(PathBuf, Vec<lime_core::exercise_ocr::PdfPaperEntry>)>,
+    ocr_req_gen: u64,
     transcribe_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -169,6 +180,7 @@ impl Default for GuiState {
             whisper_check: None,
             ocr_papers: Vec::new(),
             pdf_catalog: None,
+            ocr_req_gen: 0,
             transcribe_cancel: None,
         }
     }
@@ -498,7 +510,7 @@ fn run_whisper_download(tx: Sender<Msg>, id: String) {
 
     let dest = root.join(meta.id);
     let _ = std::fs::create_dir_all(&dest);
-    let (ok_extract, detail) = extract_whisper_zip(&zip_path, &dest);
+    let (ok_extract, detail) = crate::download::extract_whisper_zip(&zip_path, &dest);
     let _ = std::fs::remove_file(&zip_path);
     let _ = std::fs::remove_dir(&dl_dir); // 目录非空时忽略失败
 
@@ -534,41 +546,6 @@ fn whisper_runtime_complete(id: &str) -> bool {
             })
         })
         .unwrap_or(false)
-}
-
-/// 解压运行包：优先 `%SystemRoot%\System32\tar.exe`（bsdtar 支持 zip），
-/// 避免 PATH 里 Git 的 GNU tar（不支持 zip）抢先命中。
-fn extract_whisper_zip(zip: &Path, dest: &Path) -> (bool, String) {
-    let tar_exe = std::env::var("SystemRoot")
-        .ok()
-        .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("tar"));
-
-    let mut cmd = std::process::Command::new(tar_exe);
-    cmd.arg("-xf")
-        .arg(zip)
-        .arg("-C")
-        .arg(dest)
-        .arg("--include")
-        .arg("Release/whisper-cli.exe")
-        .arg("--include")
-        .arg("*.dll");
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    match cmd.output() {
-        Ok(out) if out.status.success() => (true, String::new()),
-        Ok(out) => (
-            false,
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ),
-        Err(e) => (false, format!("无法启动 tar: {e}")),
-    }
 }
 
 fn run_gui_benchmark(tx: Sender<Msg>, audio_path: Option<PathBuf>) {
@@ -997,6 +974,8 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                 // 这里按“切换前是否在播”判断，避免暂停时漏存进度/按钮状态闪回。
                 if was_playing {
                     queue_current_progress(&ui, &st, &store.borrow(), eng.shared().pos_ms());
+                } else if ui.get_wr_is_playing() {
+                    ui.invoke_wr_pause();
                 }
                 ui.set_playing(!was_playing);
             }
@@ -1171,9 +1150,11 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         crate::word_read::wire_word_read(&ui, &tts_ctrl, move || {
             let st = state_wr.borrow();
             let mut set = std::collections::BTreeSet::new();
-            for w in &st.current_words {
-                if lime_tts::g2p::is_speakable_word(&w.text) {
-                    set.insert(lime_tts::g2p::normalize_word(&w.text));
+            for s in &st.sentences {
+                for w in &s.words {
+                    if lime_tts::g2p::is_speakable_word(&w.text) {
+                        set.insert(lime_tts::g2p::normalize_word(&w.text));
+                    }
                 }
             }
             set.into_iter().collect()
@@ -1194,7 +1175,12 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("vocab")
                     .to_string();
-                (st.current_words.clone(), stem)
+                let all_words: Vec<Word> = st
+                    .sentences
+                    .iter()
+                    .flat_map(|s| s.words.iter().cloned())
+                    .collect();
+                (all_words, stem)
             };
             tts_ctrl_exp.export_limeword_from_words(&ui, &words, &stem);
         });
@@ -1512,6 +1498,9 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
             ui.set_exercise_import_error("".into());
             ui.set_exercise_import_notice("".into());
             ui.set_exercise_import_loading(false);
+            ui.set_edit_q_is_editing(false);
+            ui.set_edit_q_original_num(0);
+            ui.set_edit_q_error("".into());
             ui.set_show_exercise_modal(true);
         });
     }
@@ -1528,12 +1517,17 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
 
     {
         let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_close_exercise_modal(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
             ui.set_show_exercise_modal(false);
             ui.set_exercise_import_error("".into());
             ui.set_exercise_import_notice("".into());
             ui.set_exercise_import_loading(false);
+            ui.set_edit_q_is_editing(false);
+            ui.set_edit_q_original_num(0);
             ui.set_edit_q_error("".into());
         });
     }
@@ -1910,7 +1904,16 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                 while let Ok(m) = rx.try_recv() {
                     match m {
                         Msg::Status(s) => ui.set_status(s.into()),
-                        Msg::TranscribeProgress(p) => ui.set_transcribe_progress(p),
+                        Msg::TranscribeProgress {
+                            path,
+                            progress,
+                            status,
+                        } => {
+                            if state.borrow().path.as_ref() == Some(&path) {
+                                ui.set_status(status.into());
+                                ui.set_transcribe_progress(progress);
+                            }
+                        }
                         Msg::Error(e) => {
                             state.borrow_mut().transcribe_cancel = None;
                             ui.set_transcribe_progress(-1.0);
@@ -2012,11 +2015,25 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        Msg::ExerciseFileLoaded { file_name, result } => {
-                            handle_exercise_file_loaded(&ui, &state, file_name, result);
+                        Msg::ExerciseImportProgress { req_id, text } => {
+                            if state.borrow().ocr_req_gen == req_id {
+                                ui.set_exercise_import_notice(text.clone().into());
+                                ui.set_status(text.into());
+                            }
                         }
-                        Msg::PdfPaperLoaded { idx, result } => {
-                            handle_pdf_paper_loaded(&ui, &state, idx, result);
+                        Msg::ExerciseFileLoaded {
+                            req_id,
+                            file_name,
+                            result,
+                        } => {
+                            handle_exercise_file_loaded(&ui, &state, req_id, file_name, result);
+                        }
+                        Msg::PdfPaperLoaded {
+                            req_id,
+                            idx,
+                            result,
+                        } => {
+                            handle_pdf_paper_loaded(&ui, &state, req_id, idx, result);
                         }
                         Msg::TranscribeDone {
                             path,
@@ -2157,16 +2174,8 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         })
     });
 
-    // 退出前保存最后一次进度，并等后台写线程把队列刷完（Drop 里 join）。
-    {
-        let st = state.borrow();
-        let pos = st
-            .engine
-            .as_ref()
-            .map(|e| e.shared().pos_ms())
-            .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
-        queue_current_progress(&ui, &st, &store.borrow(), pos);
-    }
+    // 退出前取消在途转写、保存最后一次进度，并等后台写线程把队列刷完（Drop 里 join）。
+    flush_and_cancel_current_track(&ui, &state.borrow(), &store.borrow());
     drop(state.borrow_mut().progress_saver.take());
 
     run_result?;
@@ -2198,6 +2207,18 @@ fn queue_current_progress(ui: &MainWindow, st: &GuiState, store: &Store, pos_ms:
     }
 }
 
+fn flush_and_cancel_current_track(ui: &MainWindow, st: &GuiState, store: &Store) {
+    if let Some(cancel) = st.transcribe_cancel.as_ref() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    let pos = st
+        .engine
+        .as_ref()
+        .map(|e| e.shared().pos_ms())
+        .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
+    queue_current_progress(ui, st, store, pos);
+}
+
 fn load_or_analyze_media(
     path: PathBuf,
     ui: &MainWindow,
@@ -2223,16 +2244,8 @@ fn load_or_analyze_media(
         path
     };
 
-    // 切歌前把上一首的进度落盘（此时 ui.current 仍指向上一首的章节）
-    {
-        let st = state.borrow();
-        let pos = st
-            .engine
-            .as_ref()
-            .map(|e| e.shared().pos_ms())
-            .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
-        queue_current_progress(ui, &st, &store.borrow(), pos);
-    }
+    // 切歌前把上一首的进度落盘，并取消旧音频仍在运行的转写任务
+    flush_and_cancel_current_track(ui, &state.borrow(), &store.borrow());
 
     let filename = file_label(&path);
     ui.set_current_track_title(filename.clone().into());
@@ -3041,9 +3054,13 @@ fn handle_pick_exercise_file(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, tx:
         .to_string();
     let listening_only = ui.get_exercise_listening_only();
     let page_range = ui.get_exercise_pdf_page_range().to_string();
-    let audio_path = state.borrow().path.clone();
+    let (audio_path, req_id) = {
+        let mut st = state.borrow_mut();
+        st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+        (st.path.clone(), st.ocr_req_gen)
+    };
     ui.set_exercise_import_error("".into());
-    ui.set_exercise_import_notice("".into());
+    ui.set_exercise_import_notice("正在读取文档…".into());
     ui.set_exercise_import_loading(true);
     let tx = tx.clone();
     std::thread::spawn(move || {
@@ -3053,10 +3070,17 @@ fn handle_pick_exercise_file(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, tx:
             listening_only,
             audio_path.as_deref(),
             |msg| {
-                let _ = tx.send(Msg::Status(msg.to_string()));
+                let _ = tx.send(Msg::ExerciseImportProgress {
+                    req_id,
+                    text: msg.to_string(),
+                });
             },
         );
-        let _ = tx.send(Msg::ExerciseFileLoaded { file_name, result });
+        let _ = tx.send(Msg::ExerciseFileLoaded {
+            req_id,
+            file_name,
+            result,
+        });
     });
 }
 
@@ -3069,7 +3093,7 @@ fn handle_select_ocr_paper(
     let Ok(idx_usize) = usize::try_from(idx) else {
         return;
     };
-    let st = state.borrow();
+    let mut st = state.borrow_mut();
     if let Some((_, body)) = st.ocr_papers.get(idx_usize) {
         if !body.is_empty() {
             ui.set_exercise_ocr_paper_idx(idx);
@@ -3085,17 +3109,24 @@ fn handle_select_ocr_paper(
         return;
     };
     let pdf_path = pdf_path.clone();
+    st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+    let req_id = st.ocr_req_gen;
     drop(st);
 
     ui.set_exercise_ocr_paper_idx(idx);
     ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_notice("正在识别所选试卷…".into());
     ui.set_exercise_import_loading(true);
     let tx = tx.clone();
     std::thread::spawn(move || {
         let result = crate::pdf_import::load_catalog_paper(&pdf_path, &entry, |msg| {
-            let _ = tx.send(Msg::Status(msg.to_string()));
+            let _ = tx.send(Msg::ExerciseImportProgress {
+                req_id,
+                text: msg.to_string(),
+            });
         });
         let _ = tx.send(Msg::PdfPaperLoaded {
+            req_id,
             idx: idx_usize,
             result,
         });
@@ -3105,9 +3136,13 @@ fn handle_select_ocr_paper(
 fn handle_exercise_file_loaded(
     ui: &MainWindow,
     state: &Rc<RefCell<GuiState>>,
+    req_id: u64,
     file_name: String,
     result: Result<crate::pdf_import::LoadedExerciseSource, String>,
 ) {
+    if state.borrow().ocr_req_gen != req_id {
+        return;
+    }
     ui.set_exercise_import_loading(false);
     match result {
         Ok(loaded) => {
@@ -3149,9 +3184,13 @@ fn handle_exercise_file_loaded(
 fn handle_pdf_paper_loaded(
     ui: &MainWindow,
     state: &Rc<RefCell<GuiState>>,
+    req_id: u64,
     idx: usize,
     result: Result<String, String>,
 ) {
+    if state.borrow().ocr_req_gen != req_id {
+        return;
+    }
     ui.set_exercise_import_loading(false);
     match result {
         Ok(text) => {
@@ -3463,11 +3502,15 @@ fn handle_transcribe_click(ui: &MainWindow, st: &mut GuiState, tx: &Sender<Msg>)
     st.transcribe_cancel = Some(cancel.clone());
     ui.set_transcribe_progress(0.0);
     let tx2 = tx.clone();
+    let track_path = core.path.clone();
     std::thread::spawn(move || {
         lime_asr::set_current_thread_below_normal();
         let r = transcribe(&core, cancel.clone(), |m, p| {
-            let _ = tx2.send(Msg::Status(m.to_string()));
-            let _ = tx2.send(Msg::TranscribeProgress(p));
+            let _ = tx2.send(Msg::TranscribeProgress {
+                path: track_path.clone(),
+                progress: p,
+                status: m.to_string(),
+            });
         });
         match r {
             Ok(t) => {
@@ -3506,12 +3549,14 @@ fn handle_transcribe_done(
     sentences: Vec<Sentence>,
     chapters: Vec<Chapter>,
 ) {
+    st.transcribe_cancel = None;
+    if let Some(ui) = ui {
+        ui.set_transcribe_progress(-1.0);
+    }
     if st.path.as_ref() != Some(&path) {
         return;
     }
-    st.transcribe_cancel = None;
     let Some(ui) = ui else { return };
-    ui.set_transcribe_progress(-1.0);
     ui.set_has_subtitles(true);
     last_sentence.set(usize::MAX);
     if let Some(mid) = st.media_id {

@@ -99,6 +99,10 @@ impl TtsController {
         let _ = self.tx.try_send(TtsCmd::UpdateReadConfig(config));
     }
 
+    pub fn set_voice(&self, voice_id: String) {
+        let _ = self.tx.try_send(TtsCmd::SetVoice(voice_id));
+    }
+
     pub fn start_download(&self, ui: &MainWindow) {
         if self.downloading.swap(true, Ordering::SeqCst) {
             ui.set_status("单词带读任务正在进行中…".into());
@@ -403,6 +407,7 @@ pub fn wire_tts(ui: &MainWindow, ctrl: &TtsController) {
     });
 
     let ui_weak = ui.as_weak();
+    let ctrl_voice = ctrl.clone();
     ui.on_cycle_tts_voice(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         let kind = paths::active_tts_engine().unwrap_or(TtsEngineKind::Pocket);
@@ -416,6 +421,7 @@ pub fn wire_tts(ui: &MainWindow, ctrl: &TtsController) {
         let next = &voices[idx];
         ui.set_tts_voice(next.id.into());
         ui.set_tts_voice_label(next.label.into());
+        ctrl_voice.set_voice(next.id.to_string());
         ui.set_status(format!("带读音色切换为: {}", next.label).into());
     });
 

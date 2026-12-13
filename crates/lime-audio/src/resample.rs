@@ -68,6 +68,29 @@ impl LinearResampler {
         self.pos -= consumed as f64;
         consumed
     }
+
+    /// 流式重采样辅助：将 `input` 追加到 `pending`，产出所有可完整插值的帧到 `output`，
+    /// 并保留未消耗的尾帧供下一块衔接，避免块边界丢帧与咔哒声。
+    pub fn process_streaming(
+        &mut self,
+        pending: &mut Vec<f32>,
+        input: &[f32],
+        output: &mut Vec<f32>,
+    ) {
+        pending.extend_from_slice(input);
+        let ch = self.channels;
+        let in_frames = pending.len() / ch;
+        let out_frames = self.max_output_frames(in_frames);
+        output.clear();
+        if out_frames == 0 {
+            return;
+        }
+        output.resize(out_frames * ch, 0.0);
+        let consumed = self.process(pending, output);
+        if consumed > 0 {
+            pending.drain(..consumed * ch);
+        }
+    }
 }
 
 #[cfg(test)]

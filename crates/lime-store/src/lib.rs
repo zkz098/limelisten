@@ -5,7 +5,8 @@ mod schema;
 mod tests;
 
 use lime_core::{
-    normalize_chapters, Chapter, ChapterSource, Error, MaterialExercise, Media, Result, Sentence,
+    normalize_chapters, Chapter, ChapterLevel, ChapterSource, Error, MaterialExercise, Media,
+    Result, Sentence,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction};
 use schema::{
@@ -33,7 +34,17 @@ impl Store {
                 std::fs::create_dir_all(parent).map_err(store_err)?;
             }
         }
-        let db = Database::create(path).map_err(store_err)?;
+        if is_legacy_sqlite_file(path) {
+            backup_incompatible_db(path);
+        }
+        let db = match Database::create(path) {
+            Ok(db) => db,
+            Err(e) if !is_db_lock_error(&e.to_string()) && path.is_file() => {
+                backup_incompatible_db(path);
+                Database::create(path).map_err(store_err)?
+            }
+            Err(e) => return Err(store_err(e)),
+        };
         let store = Self { db: Arc::new(db) };
         store.ensure_tables()?;
         Ok(store)
@@ -150,7 +161,9 @@ impl Store {
         let mut records: Vec<MediaRecord> = Vec::new();
         for entry in media_table.iter().map_err(store_err)? {
             let (_, v) = entry.map_err(store_err)?;
-            records.push(decode_json(v.value())?);
+            if let Ok(rec) = decode_json::<MediaRecord>(v.value()) {
+                records.push(rec);
+            }
         }
         records.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| b.id.cmp(&a.id)));
 
@@ -164,7 +177,9 @@ impl Store {
                 None => (0, 0),
             };
             let is_analyzed = match chapter_table.get(rec.id).map_err(store_err)? {
-                Some(g) => !decode_json::<Vec<Chapter>>(g.value())?.is_empty(),
+                Some(g) => decode_json::<Vec<Chapter>>(g.value())
+                    .map(|cs| !cs.is_empty())
+                    .unwrap_or(false),
                 None => false,
             };
             let plays = plays_by_media.get(&rec.id).copied().unwrap_or(0).max(0) as u32;
@@ -417,23 +432,37 @@ impl Store {
             return Ok(false);
         };
         let cur = &chapters[idx];
-        let Some(next) = chapters.get(idx + 1) else {
-            return Ok(false);
+        let next_idx = if cur.level == ChapterLevel::Material {
+            match chapters[idx + 1..]
+                .iter()
+                .position(|c| c.level == ChapterLevel::Material)
+            {
+                Some(rel) => idx + 1 + rel,
+                None => return Ok(false),
+            }
+        } else {
+            let Some(next) = chapters.get(idx + 1) else {
+                return Ok(false);
+            };
+            if next.level != cur.level || next.parent != cur.parent {
+                return Ok(false);
+            }
+            idx + 1
         };
-        if next.level != cur.level || next.parent != cur.parent {
-            return Ok(false);
-        }
+        let next = &chapters[next_idx];
 
         let mut updated: Vec<Chapter> = Vec::with_capacity(chapters.len() - 1);
         for (i, c) in chapters.iter().enumerate() {
-            if i == idx + 1 {
+            if i == next_idx {
                 continue;
             }
             let mut c = c.clone();
             if i == idx {
-                c.end_ms = next.end_ms;
+                c.end_ms = c.end_ms.max(next.end_ms);
                 c.source = ChapterSource::Manual;
                 c.locked = true;
+            } else if cur.level == ChapterLevel::Material && c.parent == Some(next_idx) {
+                c.parent = Some(idx);
             }
             updated.push(c);
         }
@@ -465,6 +494,52 @@ impl Store {
     }
 }
 
+fn is_legacy_sqlite_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 16];
+    use std::io::Read;
+    f.read_exact(&mut magic).is_ok() && &magic == b"SQLite format 3\0"
+}
+
+fn is_db_lock_error(msg: &str) -> bool {
+    msg.contains("already open") || msg.contains("DatabaseAlreadyOpen") || msg.contains("lock")
+}
+
+fn backup_incompatible_db(path: &Path) {
+    let ts = now_ms();
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(format!(".bak.{ts}"));
+    let _ = std::fs::rename(path, Path::new(&bak));
+}
+
+fn find_relocated_media(
+    media_table: &redb::Table<i64, &[u8]>,
+    new_path: &str,
+    size: i64,
+) -> Result<Option<(i64, String, i64)>> {
+    if size <= 0 {
+        return Ok(None);
+    }
+    let Some(new_name) = Path::new(new_path).file_name() else {
+        return Ok(None);
+    };
+    for entry in media_table.iter().map_err(store_err)? {
+        let (_, v) = entry.map_err(store_err)?;
+        let Ok(rec) = decode_json::<MediaRecord>(v.value()) else {
+            continue;
+        };
+        if rec.size == size
+            && Path::new(&rec.path).file_name() == Some(new_name)
+            && !Path::new(&rec.path).exists()
+        {
+            return Ok(Some((rec.id, rec.path, rec.added_at)));
+        }
+    }
+    Ok(None)
+}
+
 fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Result<i64> {
     let mut idx_table = tx.open_table(MEDIA_PATH_INDEX).map_err(store_err)?;
     let mut media_table = tx.open_table(MEDIA_TABLE).map_err(store_err)?;
@@ -483,6 +558,14 @@ fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Re
             .map(|r| r.added_at)
             .unwrap_or(now);
         (id, old_added)
+    } else if let Some((old_id, old_path, old_added)) =
+        find_relocated_media(&media_table, &item.path, item.size)?
+    {
+        let _ = idx_table.remove(old_path.as_str());
+        idx_table
+            .insert(item.path.as_str(), old_id)
+            .map_err(store_err)?;
+        (old_id, old_added)
     } else {
         let mut meta = tx.open_table(META_TABLE).map_err(store_err)?;
         let next_id = meta

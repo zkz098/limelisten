@@ -326,3 +326,46 @@ fn test_exercise_storage() {
     s.delete_exercises(mid).unwrap();
     assert!(s.load_exercises(mid).unwrap().is_empty());
 }
+
+#[test]
+fn merge_adjacent_materials_keeps_child_questions() {
+    let (s, mid) = open_with_media();
+    s.replace_chapters(mid, &two_materials()).unwrap();
+    assert!(s.merge_next_chapter(mid, 0).unwrap());
+    let loaded = s.load_chapters(mid).unwrap();
+    assert_eq!(loaded.len(), 5);
+    assert_eq!(loaded[0].level, ChapterLevel::Material);
+    assert_eq!(loaded[0].end_ms, 130_000);
+    assert!(loaded[1..].iter().all(|c| c.parent == Some(0)));
+    assert!(lime_core::chapters_are_canonical(&loaded));
+}
+
+#[test]
+fn open_recovers_from_legacy_sqlite_file() {
+    let dir = std::env::temp_dir().join(format!("lime_store_sqlite_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("library.db");
+    std::fs::write(&db_path, b"SQLite format 3\0legacy content").unwrap();
+
+    let s = Store::open(&db_path).unwrap();
+    let mid = s.upsert_media("a.mp3", 100, 1, 5000, 44100, 2).unwrap();
+    assert!(mid > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relocated_media_reuses_id_when_old_path_missing() {
+    let s = Store::open_in_memory().unwrap();
+    let id1 = s
+        .upsert_media("/nonexistent/old/lesson01.mp3", 123456, 1, 60000, 44100, 2)
+        .unwrap();
+    let id2 = s
+        .upsert_media("/new/classroom/lesson01.mp3", 123456, 2, 60000, 44100, 2)
+        .unwrap();
+    assert_eq!(id1, id2);
+    assert!(s
+        .get_media_by_path("/new/classroom/lesson01.mp3")
+        .unwrap()
+        .is_some());
+}

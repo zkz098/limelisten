@@ -20,10 +20,37 @@ fn print_help() {
 
 Release 专属优化:
     当指定 --release 或执行 dist 时，xtask 会自动注入编译参数：
-      - 所有平台：-C target-cpu=x86-64-v3（启用 AVX2/FMA 等现代指令集加速）
       - Windows 平台：-C target-feature=+crt-static（静态链接 C/C++ CRT，便携运行）
+      - 兼容通用 x86-64 CPU（默认不强制 AVX2 / x86-64-v3，确保低功耗一体机可直接运行）
+      - 可选设置 LIMELISTEN_TARGET_CPU=x86-64-v3 开启特定指令集优化
 "#
     );
+}
+
+fn apply_release_rustflags(cmd: &mut Command, is_windows: bool, label: &str) {
+    let mut flags: Vec<String> = Vec::new();
+    if is_windows {
+        flags.push("-C target-feature=+crt-static".to_string());
+    }
+    if let Ok(cpu) = env::var("LIMELISTEN_TARGET_CPU") {
+        let cpu = cpu.trim();
+        if !cpu.is_empty() {
+            flags.push(format!("-C target-cpu={cpu}"));
+        }
+    }
+    let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
+    for flag in &flags {
+        if !rustflags.contains(flag.as_str()) {
+            if !rustflags.is_empty() {
+                rustflags.push(' ');
+            }
+            rustflags.push_str(flag);
+        }
+    }
+    if !rustflags.is_empty() {
+        eprintln!("== {label} (release 专属参数): RUSTFLAGS={rustflags}");
+        cmd.env("RUSTFLAGS", &rustflags);
+    }
 }
 
 fn package_dist(raw_args: &[String]) {
@@ -36,7 +63,7 @@ fn package_dist(raw_args: &[String]) {
     }
 
     let version = version
-        .unwrap_or_else(|| env::var("LIMELISTEN_VERSION").unwrap_or_else(|_| "0.1.7".to_string()));
+        .unwrap_or_else(|| env::var("LIMELISTEN_VERSION").unwrap_or_else(|_| "0.2.16".to_string()));
     let version = version.trim_start_matches('v');
 
     let os_str = if cfg!(target_os = "windows") {
@@ -62,24 +89,7 @@ fn package_dist(raw_args: &[String]) {
         "limelisten",
     ]);
 
-    let is_windows = cfg!(target_os = "windows");
-    let mut flags = Vec::new();
-    if is_windows {
-        flags.push("-C target-feature=+crt-static");
-    }
-    flags.push("-C target-cpu=x86-64-v3");
-
-    let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-    for flag in flags {
-        if !rustflags.contains(flag) {
-            if !rustflags.is_empty() {
-                rustflags.push(' ');
-            }
-            rustflags.push_str(flag);
-        }
-    }
-    cmd.env("RUSTFLAGS", &rustflags);
-    eprintln!("== xtask dist (release 专属参数): RUSTFLAGS={}", rustflags);
+    apply_release_rustflags(&mut cmd, cfg!(target_os = "windows"), "xtask dist");
 
     let status = cmd.status().expect("无法执行 cargo build");
     if !status.success() {
@@ -116,8 +126,10 @@ fn package_dist(raw_args: &[String]) {
     let readme_content = r#"LimeListen 绿色便携版
 ====================
 1. 运行可执行程序即可直接启动 LimeListen。
-2. Whisper 转写引擎与 AI 语音模型可在软件界面「测速与模型」面板中一键下载。
-3. 若使用语音转写功能，需确保系统已安装 Microsoft Visual C++ 2015-2022 运行库 (x64)：
+   （若老显卡或低功耗一体机启动黑屏，请设置环境变量 SLINT_BACKEND=winit-software 后启动）
+2. Whisper 转写引擎、语音模型与本地 TTS 语音包可在软件「系统设置」中一键下载。
+3. 使用语音转写、PDF 扫描题 OCR 或本地单词带读功能时，需确保系统已安装
+   Microsoft Visual C++ 2015-2022 运行库 (x64)：
    官方下载地址：https://aka.ms/vs/17/release/vc_redist.x64.exe
 4. 所有运行数据、库索引与模型将保存在本软件同级目录下，不污染系统盘。
 "#;
@@ -171,25 +183,7 @@ fn main() {
     if is_release {
         let is_windows =
             cfg!(target_os = "windows") || cargo_args.iter().any(|a| a.contains("windows"));
-
-        let mut flags = Vec::new();
-        if is_windows {
-            flags.push("-C target-feature=+crt-static");
-        }
-        flags.push("-C target-cpu=x86-64-v3");
-
-        let mut rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-        for flag in flags {
-            if !rustflags.contains(flag) {
-                if !rustflags.is_empty() {
-                    rustflags.push(' ');
-                }
-                rustflags.push_str(flag);
-            }
-        }
-
-        eprintln!("== xtask (release 专属参数): RUSTFLAGS={}", rustflags);
-        cmd.env("RUSTFLAGS", rustflags);
+        apply_release_rustflags(&mut cmd, is_windows, "xtask");
     }
 
     match cmd.status() {

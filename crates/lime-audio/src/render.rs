@@ -41,7 +41,6 @@ pub fn render(path: &Path, opt: &RenderOptions) -> Result<Vec<f32>> {
     if opt.start_ms > 0 {
         dec.seek_ms(opt.start_ms)?;
     }
-    let rate_scale = src_rate as f64 / opt.target_rate as f64;
     let mut stretch = Stretcher::new(opt.channels, opt.target_rate);
     stretch.set_speed(opt.speed);
     let mut resampler = if src_rate != opt.target_rate {
@@ -60,6 +59,8 @@ pub fn render(path: &Path, opt: &RenderOptions) -> Result<Vec<f32>> {
         .map(|ms| (ms as f64 / 1000.0 * opt.target_rate as f64) as u64);
 
     let mut out: Vec<f32> = Vec::new();
+    let mut resample_pending: Vec<f32> = Vec::new();
+    let mut resampled_buf: Vec<f32> = Vec::new();
     // 跳过启动预热（与实时播放路径保持一致，否则离线结果会多出开头的高频垃圾）
     let mut skip_out: usize = if std::env::var_os("LIME_NO_WARMUP_SKIP").is_some() {
         0
@@ -97,16 +98,15 @@ pub fn render(path: &Path, opt: &RenderOptions) -> Result<Vec<f32>> {
             }
         }
 
-        let at_rate: Vec<f32> = if let Some(r) = resampler.as_mut() {
-            let n = ((frames as f64) / rate_scale).round() as usize;
-            let mut y = vec![0.0f32; n.max(1) * opt.channels];
-            r.process(&norm, &mut y);
-            y
-        } else {
-            norm
+        let Some(mut chunk) = stretch_block(
+            &mut resampler,
+            &mut resample_pending,
+            &mut resampled_buf,
+            &mut stretch,
+            &norm,
+        ) else {
+            continue;
         };
-
-        let mut chunk = stretch.process(&at_rate).to_vec();
         if skip_out > 0 {
             let n_frames = chunk.len() / opt.channels;
             let drop_frames = skip_out.min(n_frames);
@@ -127,6 +127,25 @@ pub fn render(path: &Path, opt: &RenderOptions) -> Result<Vec<f32>> {
     stretch.flush(&mut t);
     out.extend_from_slice(&t);
     Ok(out)
+}
+
+fn stretch_block(
+    resampler: &mut Option<LinearResampler>,
+    pending: &mut Vec<f32>,
+    resampled: &mut Vec<f32>,
+    stretch: &mut Stretcher,
+    norm: &[f32],
+) -> Option<Vec<f32>> {
+    let at_rate: &[f32] = if let Some(r) = resampler.as_mut() {
+        r.process_streaming(pending, norm, resampled);
+        if resampled.is_empty() {
+            return None;
+        }
+        resampled
+    } else {
+        norm
+    };
+    Some(stretch.process(at_rate).to_vec())
 }
 
 /// 流式 16-bit PCM WAV 写入器。

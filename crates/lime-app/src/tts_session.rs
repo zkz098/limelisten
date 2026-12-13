@@ -77,6 +77,7 @@ pub enum TtsCmd {
     PrevWord,
     JumpWord(usize),
     UpdateReadConfig(WordReadConfig),
+    SetVoice(String),
 }
 
 /// 根据朗读音频时长计算停顿时间（毫秒）。
@@ -379,6 +380,9 @@ fn apply_cmd(
         TtsCmd::UpdateReadConfig(config) => {
             session.config = config;
         }
+        TtsCmd::SetVoice(voice_id) => {
+            session.config.voice_id = voice_id;
+        }
     }
 }
 
@@ -440,10 +444,10 @@ fn play_item_repeats(
         if let Some(p) = player.as_ref() {
             p.play_mono(clip.samples, clip.rate);
         }
-        if rep + 1 == repeats {
+        if rep + 1 == repeats && !sentence_mode {
             if let Some(next) = next_item {
                 if rx.is_empty() {
-                    prefetch_next_item(svc, next, sentence_mode);
+                    prefetch_next_item(svc, next, false);
                 }
             }
         }

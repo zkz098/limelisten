@@ -167,23 +167,13 @@ impl WhisperCli {
             const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
             cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| Error::Asr(format!("spawn {}: {e}", self.exe.display())))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    return Err(Error::Asr("cancelled".into()));
-                }
-                if let Some(p) = parse_progress(&line) {
-                    on_progress(p);
-                }
-            }
+        let status = wait_whisper_with_cancel(child, cancel.clone(), &mut on_progress)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Asr("cancelled".into()));
         }
-        let status = child.wait().map_err(|e| Error::Asr(e.to_string()))?;
         if !status.success() {
             #[cfg(windows)]
             if let Some(code) = status.code() {
@@ -200,6 +190,55 @@ impl WhisperCli {
             .map_err(|e| Error::Asr(format!("read {}: {e}", json.display())))?;
         parse_words_json(&raw)
     }
+}
+
+fn wait_whisper_with_cancel(
+    mut child: std::process::Child,
+    cancel: Arc<AtomicBool>,
+    on_progress: &mut impl FnMut(f32),
+) -> Result<std::process::ExitStatus> {
+    let stderr = child.stderr.take();
+    let child = Arc::new(std::sync::Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let child = child.clone();
+        let cancel = cancel.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = child.lock() {
+                        let _ = guard.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+
+    if let Some(stderr) = stderr {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                if let Ok(mut guard) = child.lock() {
+                    let _ = guard.kill();
+                }
+                break;
+            }
+            if let Some(p) = parse_progress(&line) {
+                on_progress(p);
+            }
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = watcher.join();
+    let status = child
+        .lock()
+        .map_err(|_| Error::Asr("whisper child lock poisoned".into()))?
+        .wait()
+        .map_err(|e| Error::Asr(e.to_string()))?;
+    Ok(status)
 }
 
 /// 解码参数 + 语言（**不含模型**）的指纹。

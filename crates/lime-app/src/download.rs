@@ -25,6 +25,12 @@ pub fn curl_download(
         .arg("2")
         .arg("--connect-timeout")
         .arg("20")
+        .arg("--speed-limit")
+        .arg("1024")
+        .arg("--speed-time")
+        .arg("25")
+        .arg("--max-time")
+        .arg("600")
         .arg("-o")
         .arg(dest)
         .arg(url);
@@ -74,6 +80,50 @@ pub fn curl_download(
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// 用内置 `zip` crate 解压 Whisper 运行包（提取 `whisper-cli.exe` 与 `*.dll`），
+/// 避免依赖系统 `tar.exe`（兼容老版 Windows 与 Linux）。
+pub fn extract_whisper_zip(zip_path: &Path, dest: &Path) -> (bool, String) {
+    let file = match std::fs::File::open(zip_path) {
+        Ok(f) => f,
+        Err(e) => return (false, format!("打开压缩包失败: {e}")),
+    };
+    let mut archive = match zip::ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => return (false, format!("解析 zip 失败: {e}")),
+    };
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let lower = rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let wanted = lower == "release/whisper-cli.exe" || lower.ends_with(".dll");
+        if !wanted {
+            continue;
+        }
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut out_file = match std::fs::File::create(&out_path) {
+            Ok(f) => f,
+            Err(e) => return (false, format!("创建文件失败: {e}")),
+        };
+        if let Err(e) = std::io::copy(&mut entry, &mut out_file) {
+            return (false, format!("解压写入失败: {e}"));
+        }
+    }
+    (true, String::new())
 }
 
 #[cfg(test)]

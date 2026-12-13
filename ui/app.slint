@@ -636,25 +636,29 @@ export component MainWindow inherits Window {
                                 VerticalLayout {
                                     padding: 8px;
                                     spacing: 6px;
-                                    HorizontalLayout {
+                                    Rectangle {
                                         height: 18px;
-                                        spacing: 6px;
-                                        cross-axis-alignment: center;
-                                        RiIcon { icon: Ri.tools; icon-size: 13px; icon-color: Theme.text-secondary; }
-                                        Text {
-                                            text: "章节微调 (第 " + (root.current + 1) + " 项)";
-                                            color: Theme.text-secondary;
-                                            font-size: 11px;
-                                            font-weight: 700;
-                                            horizontal-stretch: 1;
-                                            vertical-alignment: center;
-                                        }
-                                        RiIcon {
-                                            icon: root.fine-tune-expanded ? Ri.arrow-down-s : Ri.arrow-up-s;
-                                            icon-size: 14px;
-                                            icon-color: Theme.text-muted;
+                                        HorizontalLayout {
+                                            width: 100%; height: 100%;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            RiIcon { icon: Ri.tools; icon-size: 13px; icon-color: Theme.text-secondary; }
+                                            Text {
+                                                text: "章节微调 (第 " + (root.current + 1) + " 项)";
+                                                color: Theme.text-secondary;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                            RiIcon {
+                                                icon: root.fine-tune-expanded ? Ri.arrow-down-s : Ri.arrow-up-s;
+                                                icon-size: 14px;
+                                                icon-color: Theme.text-muted;
+                                            }
                                         }
                                         TouchArea {
+                                            width: 100%; height: 100%;
                                             mouse-cursor: pointer;
                                             clicked => { root.fine-tune-expanded = !root.fine-tune-expanded; }
                                         }

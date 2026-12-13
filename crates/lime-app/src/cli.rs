@@ -983,7 +983,7 @@ pub fn prepare_benchmark_wav(sample_path: Option<&str>) -> Result<(PathBuf, f64)
             .find(|p| p.is_file())
             .ok_or_else(|| {
                 anyhow!(
-                    "未找到可用于测速的样本音频，请通过 `limelisten --bench <音频>` 指定音频文件"
+                    "请先打开任意一个音频文件后再开始测速（命令行可使用 `limelisten --bench <音频>` 指定样本）"
                 )
             })?
     };
