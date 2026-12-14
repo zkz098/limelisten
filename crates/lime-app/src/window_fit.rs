@@ -257,6 +257,29 @@ pub fn set_presentation_mode(ui: &MainWindow, enabled: bool) {
     ui.window().set_fullscreen(enabled);
 }
 
+/// 切歌或加载新音频前重置界面上的章节、字幕、题目与播放进度状态。
+pub fn reset_track_ui(ui: &MainWindow, filename: &str) {
+    ui.set_current_track_title(filename.into());
+    ui.set_current(-1);
+    ui.set_chapters(slint::ModelRc::default());
+    ui.set_chapter_total(0);
+    ui.set_duration(0.0);
+    ui.set_lines(slint::ModelRc::default());
+    ui.set_active_word(-1);
+    ui.set_has_subtitles(false);
+    ui.set_has_chapters(false);
+    ui.set_has_exercises(false);
+    ui.set_exercise_import_warning("".into());
+    ui.set_exercise_submitted(false);
+    ui.set_current_exercises(slint::ModelRc::default());
+    ui.set_current_exercise_material_title("".into());
+    ui.set_next_line("".into());
+    ui.set_chime_info("".into());
+    ui.set_playing(false);
+    ui.set_position(0.0);
+    ui.set_transcribe_progress(-1.0);
+}
+
 fn should_handle_playback_shortcut(ui: &MainWindow) -> bool {
     !ui.get_show_bench_modal()
         && !ui.get_show_about_modal()
@@ -264,45 +287,79 @@ fn should_handle_playback_shortcut(ui: &MainWindow) -> bool {
         && ui.get_main_tab() != 3
 }
 
-fn handle_keyboard_shortcut(ui_weak: &slint::Weak<MainWindow>, key: winit::keyboard::NamedKey) {
-    let ui_weak = ui_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        let Some(ui) = ui_weak.upgrade() else { return };
-        if key == winit::keyboard::NamedKey::Escape && ui.get_exercise_presentation_mode() {
-            set_presentation_mode(&ui, false);
-            return;
+fn handle_escape_shortcut(ui: &MainWindow) -> bool {
+    if ui.get_exercise_presentation_mode() {
+        set_presentation_mode(ui, false);
+        return true;
+    }
+    if ui.get_show_export_menu() {
+        ui.set_show_export_menu(false);
+        return true;
+    }
+    if ui.get_show_about_modal() {
+        ui.set_show_about_modal(false);
+        return true;
+    }
+    if ui.get_show_exercise_modal() {
+        ui.invoke_close_exercise_modal();
+        return true;
+    }
+    if ui.get_show_bench_modal() {
+        ui.set_show_bench_modal(false);
+        return true;
+    }
+    false
+}
+
+fn handle_keyboard_shortcut(
+    ui_weak: &slint::Weak<MainWindow>,
+    key: winit::keyboard::NamedKey,
+) -> bool {
+    let Some(ui) = ui_weak.upgrade() else {
+        return false;
+    };
+    if key == winit::keyboard::NamedKey::Escape {
+        return handle_escape_shortcut(&ui);
+    }
+    if !should_handle_playback_shortcut(&ui) {
+        return false;
+    }
+    match key {
+        winit::keyboard::NamedKey::Space => {
+            ui.invoke_play_pause();
+            true
         }
-        if !should_handle_playback_shortcut(&ui) {
-            return;
-        }
-        match key {
-            winit::keyboard::NamedKey::Space => ui.invoke_play_pause(),
-            winit::keyboard::NamedKey::ArrowLeft => {
-                if ui.get_exercise_presentation_mode() {
-                    ui.invoke_step_exercise_material(-1);
-                } else {
-                    ui.invoke_prev_chapter();
-                }
+        winit::keyboard::NamedKey::ArrowLeft => {
+            if ui.get_exercise_presentation_mode() {
+                ui.invoke_step_exercise_material(-1);
+            } else {
+                ui.invoke_prev_chapter();
             }
-            winit::keyboard::NamedKey::ArrowRight => {
-                if ui.get_exercise_presentation_mode() {
-                    ui.invoke_step_exercise_material(1);
-                } else {
-                    ui.invoke_next_chapter();
-                }
-            }
-            _ => {}
+            true
         }
-    });
+        winit::keyboard::NamedKey::ArrowRight => {
+            if ui.get_exercise_presentation_mode() {
+                ui.invoke_step_exercise_material(1);
+            } else {
+                ui.invoke_next_chapter();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// 处理 winit 窗口事件：跨屏缩放自适应、窗口尺寸响应式标志同步及播放/演示快捷键。
 fn handle_winit_window_event(
     ui_weak: &slint::Weak<MainWindow>,
+    modifiers: &std::cell::Cell<winit::keyboard::ModifiersState>,
     win: &slint::Window,
     event: &winit::event::WindowEvent,
-) {
+) -> EventResult {
     match event {
+        winit::event::WindowEvent::ModifiersChanged(mods) => {
+            modifiers.set(mods.state());
+        }
         winit::event::WindowEvent::ScaleFactorChanged { .. } => {
             let ui_weak = ui_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -327,12 +384,19 @@ fn handle_winit_window_event(
         winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Pressed && !event.repeat =>
         {
+            let mods = modifiers.get();
+            if mods.control_key() || mods.alt_key() || mods.super_key() {
+                return EventResult::Propagate;
+            }
             if let winit::keyboard::Key::Named(key) = event.logical_key {
-                handle_keyboard_shortcut(ui_weak, key);
+                if handle_keyboard_shortcut(ui_weak, key) {
+                    return EventResult::PreventDefault;
+                }
             }
         }
         _ => {}
     }
+    EventResult::Propagate
 }
 
 /// 显示主窗口、按当前显示器可用工作区自适应窗口大小，并监听跨屏 DPI 切换与窗口缩放事件。
@@ -349,9 +413,9 @@ pub fn show_and_fit(ui: &MainWindow) -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    let modifiers = std::cell::Cell::new(winit::keyboard::ModifiersState::empty());
     ui.window().on_winit_window_event(move |win, event| {
-        handle_winit_window_event(&ui_weak, win, event);
-        EventResult::Propagate
+        handle_winit_window_event(&ui_weak, &modifiers, win, event)
     });
 
     Ok(())

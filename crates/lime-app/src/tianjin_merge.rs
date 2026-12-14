@@ -129,6 +129,18 @@ pub fn prepare_exercise_import(
     })
 }
 
+/// 试题导入成功后收尾弹窗与主界面提示状态。
+pub fn finish_import_modal_ui(ui: &crate::MainWindow, warning: &str, status: &str) {
+    ui.set_show_exercise_modal(false);
+    ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_notice("".into());
+    ui.set_exercise_import_warning(warning.into());
+    ui.set_exercise_import_text("".into());
+    ui.set_exercise_import_loading(false);
+    ui.set_main_tab(1);
+    ui.set_status(status.into());
+}
+
 fn open_or_export_16k_wav(audio_path: &Path) -> Option<Wav16kReader> {
     let wav = wav_16k_path(audio_path);
     if !wav.is_file() {

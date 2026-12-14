@@ -186,7 +186,10 @@ fn load_pdf_source(
 
     let initial_idx = pick_best_catalog_index(&entries, audio_path);
     let entry = &entries[initial_idx];
-    let indices: Vec<usize> = (entry.start_page..=entry.end_page.min(spans.len() - 1)).collect();
+    let last_page = spans.len().saturating_sub(1);
+    let start_page = entry.start_page.min(last_page);
+    let end_page = entry.end_page.min(last_page);
+    let indices: Vec<usize> = (start_page..=end_page).collect();
     let texts = ocr_pages_with_cache(&bytes, &spans, &indices, &fp, on_status)?;
     let initial_text = extract_single_paper_text(&texts, entry);
     Ok(LoadedExerciseSource::PdfCatalog {
@@ -294,7 +297,7 @@ fn load_or_scan_catalog(
             entries: entries.clone(),
         };
         if let Ok(json) = serde_json::to_string(&payload) {
-            let _ = std::fs::write(&cache_path, json);
+            let _ = crate::download::write_bytes_atomic(&cache_path, json.as_bytes());
             prune_pdf_ocr_cache(&pdf_ocr_cache_dir());
         }
     }
@@ -315,10 +318,12 @@ fn ocr_pages_with_cache(
     for (pos, &page_idx) in indices.iter().enumerate() {
         let p = page_cache_path(&cache_dir, fp, page_idx);
         if let Ok(cached) = std::fs::read_to_string(&p) {
-            results[pos] = cached;
-        } else {
-            missing.push((pos, page_idx));
+            if !cached.trim().is_empty() {
+                results[pos] = cached;
+                continue;
+            }
         }
+        missing.push((pos, page_idx));
     }
     if missing.is_empty() {
         on_status("已命中本地 PDF OCR 缓存");
@@ -343,7 +348,9 @@ fn ocr_pages_with_cache(
 
     for ((pos, page_idx), text) in missing.into_iter().zip(fresh) {
         let p = page_cache_path(&cache_dir, fp, page_idx);
-        let _ = std::fs::write(&p, &text);
+        if !text.trim().is_empty() {
+            let _ = crate::download::write_bytes_atomic(&p, text.as_bytes());
+        }
         results[pos] = text;
     }
     prune_pdf_ocr_cache(&cache_dir);

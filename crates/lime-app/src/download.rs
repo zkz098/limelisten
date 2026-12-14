@@ -126,6 +126,54 @@ pub fn extract_whisper_zip(zip_path: &Path, dest: &Path) -> (bool, String) {
     (true, String::new())
 }
 
+/// 原子写入文件：先写入同目录临时文件并落盘，再重命名覆盖目标路径，避免中断留下半成品。
+pub fn write_bytes_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    let tmp = dest.with_extension(format!(
+        "{}.tmp.{}",
+        dest.extension().and_then(|s| s.to_str()).unwrap_or("bin"),
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+            if std::fs::rename(&tmp, dest).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("提交目标文件失败: {e}"));
+    }
+    Ok(())
+}
+
+/// 检查指定 Whisper 运行目录是否已完整解压 `whisper-cli.exe` 与依赖 DLL。
+pub fn whisper_runtime_complete(id: &str) -> bool {
+    let release = crate::paths::whisper_dir().join(id).join("Release");
+    if !release.join("whisper-cli.exe").is_file() {
+        return false;
+    }
+    std::fs::read_dir(&release)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("dll"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::min_valid_download_bytes;

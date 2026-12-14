@@ -28,6 +28,7 @@
 *.flac
 *.ogg
 *.log
+*.pdf
 
 # Python 侦察脚本产物
 __pycache__/

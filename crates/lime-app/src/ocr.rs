@@ -3,14 +3,14 @@
 //! 直接复用项目已有的 `ort` 动态库加载机制；模型首次使用时从 PyPI 镜像自动下载
 //! `rapidocr_onnxruntime` 轻量 wheel（约 15.5 MB）并解压 `det` + `rec` ONNX 模型。
 
-use crate::download::curl_download;
+use crate::download::{curl_download, write_bytes_atomic};
 use crate::paths;
 use image::{ImageFormat, RgbImage};
 use ndarray::Array4;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::TensorRef;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const DET_MAX_SIDE: u32 = 1024;
@@ -57,6 +57,9 @@ pub struct OcrEngine {
 impl OcrEngine {
     /// 确保 ORT 动态库与 PP-OCRv4 模型就绪（缺失时自动下载），并加载引擎。
     pub fn load_or_download(mut on_status: impl FnMut(&str)) -> Result<Self, String> {
+        if !lime_tts::vc_runtime_available() {
+            return Err(lime_tts::vc_runtime_missing_message());
+        }
         let dylib = ensure_ort_available(&mut on_status)?;
         let (det_path, rec_path) = ensure_ocr_models(&mut on_status)?;
         Self::load(&dylib, &det_path, &rec_path)
@@ -701,14 +704,11 @@ fn extract_ocr_models(archive: &Path, det_dest: &Path, rec_dest: &Path) -> Resul
         } else {
             continue;
         };
-        let mut out =
-            std::fs::File::create(target).map_err(|e| format!("创建模型文件失败: {e}"))?;
         let mut buf = Vec::new();
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("解压模型失败: {e}"))?;
-        out.write_all(&buf)
-            .map_err(|e| format!("写入模型失败: {e}"))?;
+        write_bytes_atomic(target, &buf)?;
     }
 
     if got_det && got_rec {

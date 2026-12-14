@@ -441,6 +441,7 @@ export component MainWindow inherits Window {
                     // 状态胶囊
                     Rectangle {
                         height: 24px;
+                        max-width: 240px;
                         border-radius: 12px;
                         background: Theme.bg-subtle;
                         border-width: 1px;
@@ -453,6 +454,7 @@ export component MainWindow inherits Window {
                                 font-size: 11px;
                                 font-weight: 600;
                                 vertical-alignment: center;
+                                overflow: elide;
                             }
                         }
                     }

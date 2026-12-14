@@ -88,6 +88,11 @@ enum Msg {
         idx: usize,
         result: Result<String, String>,
     },
+    ExerciseImportPrepared {
+        req_id: u64,
+        media_id: Option<i64>,
+        outcome: Option<crate::tianjin_merge::ImportOutcome>,
+    },
 }
 
 /// 文件夹扫描结果（后台线程产出；入库由 UI 线程单事务完成）。
@@ -514,7 +519,7 @@ fn run_whisper_download(tx: Sender<Msg>, id: String) {
     let _ = std::fs::remove_file(&zip_path);
     let _ = std::fs::remove_dir(&dl_dir); // 目录非空时忽略失败
 
-    if ok_extract && whisper_runtime_complete(meta.id) {
+    if ok_extract && crate::download::whisper_runtime_complete(meta.id) {
         let _ = tx.send(Msg::WhisperDownloadDone {
             id,
             success: true,
@@ -527,25 +532,6 @@ fn run_whisper_download(tx: Sender<Msg>, id: String) {
             msg: format!("{} 解压失败: {detail}", meta.name),
         });
     }
-}
-
-/// `whisper-cli.exe` 与依赖 DLL 都已解压到位
-fn whisper_runtime_complete(id: &str) -> bool {
-    let release = paths::whisper_dir().join(id).join("Release");
-    if !release.join("whisper-cli.exe").is_file() {
-        return false;
-    }
-    std::fs::read_dir(&release)
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("dll"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
 }
 
 fn run_gui_benchmark(tx: Sender<Msg>, audio_path: Option<PathBuf>) {
@@ -1409,6 +1395,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
             let mut st = state.borrow_mut();
             refresh_bench_models_ui(&ui, &st);
             refresh_whisper_ui(&ui, &mut st);
+            crate::tts::refresh_tts_ui(&ui);
             ui.set_show_bench_modal(true);
         });
     }
@@ -1804,10 +1791,10 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        let store = store.clone();
+        let tx = tx.clone();
         ui.on_submit_exercise_import(move |text_slint| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            handle_submit_exercise_import(&ui, &state, &store, text_slint.to_string());
+            handle_submit_exercise_import(&ui, &state, &tx, text_slint.to_string());
         });
     }
 
@@ -2035,6 +2022,13 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                         } => {
                             handle_pdf_paper_loaded(&ui, &state, req_id, idx, result);
                         }
+                        Msg::ExerciseImportPrepared {
+                            req_id,
+                            media_id,
+                            outcome,
+                        } => {
+                            finish_exercise_import(&ui, &state, &store, req_id, media_id, outcome);
+                        }
                         Msg::TranscribeDone {
                             path,
                             sentences,
@@ -2248,30 +2242,14 @@ fn load_or_analyze_media(
     flush_and_cancel_current_track(ui, &state.borrow(), &store.borrow());
 
     let filename = file_label(&path);
-    ui.set_current_track_title(filename.clone().into());
     last_sentence.set(usize::MAX);
-    ui.set_current(-1);
-    ui.set_lines(ModelRc::new(
-        VecModel::from(Vec::<ModelRc<WordCell>>::new()),
-    ));
-    ui.set_active_word(-1);
-    ui.set_has_subtitles(false);
-    ui.set_has_chapters(false);
-    ui.set_has_exercises(false);
-    ui.set_exercise_import_warning("".into());
-    ui.set_exercise_submitted(false);
-    ui.set_current_exercises(ModelRc::new(VecModel::default()));
-    ui.set_current_exercise_material_title("".into());
-    ui.set_next_line("".into());
-    ui.set_chime_info("".into());
-    ui.set_playing(false);
-    ui.set_position(0.0);
-    ui.set_transcribe_progress(-1.0);
+    crate::window_fit::reset_track_ui(ui, &filename);
 
     let Ok(info) = lime_audio::probe(&path) else {
         ui.set_status(format!("解析失败: {}", path.display()).into());
         return;
     };
+    ui.set_duration(info.duration_ms as f32);
 
     let size = std::fs::metadata(&path)
         .map(|m| m.len() as i64)
@@ -2490,11 +2468,7 @@ fn load_or_analyze_media(
                     });
                     st.sentences = sents;
                     st.exercises = exercises;
-                    st.user_answers.clear();
-                    st.exercise_submitted = false;
-                    st.active_material_ordinal = 1;
-                    st.active_question_num = None;
-                    refresh_exercise_ui(ui, &st);
+                    reset_exercise_session_ui(ui, &mut st);
 
                     if saved_ord > 0 && (saved_ord as usize) <= chapters.len() {
                         let hidden = hidden_rows(&chapters, &collapsed);
@@ -2514,15 +2488,19 @@ fn load_or_analyze_media(
         {
             let mut st = state.borrow_mut();
             st.exercises.clear();
-            st.user_answers.clear();
-            st.exercise_submitted = false;
-            st.active_material_ordinal = 1;
-            st.active_question_num = None;
-            refresh_exercise_ui(ui, &st);
+            reset_exercise_session_ui(ui, &mut st);
         }
         ui.set_status(format!("正在切分：{filename}").into());
         spawn_analyze(path, ui.as_weak(), tx.clone(), state.clone(), store.clone());
     }
+}
+
+fn reset_exercise_session_ui(ui: &MainWindow, st: &mut GuiState) {
+    st.user_answers.clear();
+    st.exercise_submitted = false;
+    st.active_material_ordinal = 1;
+    st.active_question_num = None;
+    refresh_exercise_ui(ui, st);
 }
 
 /// 缓存字幕是否过期（需要重新转写）。
@@ -2607,6 +2585,12 @@ fn refresh_media_list(ui: &MainWindow, store: &Store, state: &mut GuiState) {
             .collect();
         ui.set_media_list(ModelRc::new(VecModel::from(rows)));
         state.media_list = items;
+        let active_idx = state
+            .media_id
+            .and_then(|id| state.media_list.iter().position(|m| m.id == id))
+            .map(|i| i as i32)
+            .unwrap_or(-1);
+        ui.set_current_media_idx(active_idx);
     }
 }
 
@@ -3207,7 +3191,7 @@ fn handle_pdf_paper_loaded(
 fn handle_submit_exercise_import(
     ui: &MainWindow,
     state: &Rc<RefCell<GuiState>>,
-    store: &Rc<RefCell<Store>>,
+    tx: &Sender<Msg>,
     text: String,
 ) {
     if text.trim().is_empty() {
@@ -3215,12 +3199,52 @@ fn handle_submit_exercise_import(
         return;
     }
     let mode = ExerciseMode::from_index(ui.get_exercise_import_mode());
-    let outcome = {
-        let st = state.borrow();
-        let chapters = st.core.as_ref().map(|c| c.chapters.as_slice());
-        crate::tianjin_merge::prepare_exercise_import(&text, chapters, st.path.as_deref(), mode)
+    let (req_id, media_id, chapters, audio_path) = {
+        let mut st = state.borrow_mut();
+        st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+        (
+            st.ocr_req_gen,
+            st.media_id,
+            st.core.as_ref().map(|c| c.chapters.clone()),
+            st.path.clone(),
+        )
     };
+    ui.set_exercise_import_error("".into());
+    ui.set_exercise_import_notice("正在解析并对齐试题…".into());
+    ui.set_exercise_import_loading(true);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let outcome = crate::tianjin_merge::prepare_exercise_import(
+            &text,
+            chapters.as_deref(),
+            audio_path.as_deref(),
+            mode,
+        );
+        let _ = tx.send(Msg::ExerciseImportPrepared {
+            req_id,
+            media_id,
+            outcome,
+        });
+    });
+}
+
+fn finish_exercise_import(
+    ui: &MainWindow,
+    state: &Rc<RefCell<GuiState>>,
+    store: &Rc<RefCell<Store>>,
+    req_id: u64,
+    media_id: Option<i64>,
+    outcome: Option<crate::tianjin_merge::ImportOutcome>,
+) {
+    {
+        let st = state.borrow();
+        if st.ocr_req_gen != req_id || st.media_id != media_id {
+            return;
+        }
+    }
+    ui.set_exercise_import_loading(false);
     let Some(outcome) = outcome else {
+        ui.set_exercise_import_notice("".into());
         ui.set_exercise_import_error(
             "未能识别出试题，请确保包含题号（如 1.）和选项（如 A. B.）".into(),
         );
@@ -3228,7 +3252,6 @@ fn handle_submit_exercise_import(
     };
     {
         let mut st = state.borrow_mut();
-        let media_id = st.media_id;
         if let Some(chapters) = outcome.merged_chapters {
             let keep_seq = st
                 .core
@@ -3242,30 +3265,19 @@ fn handle_submit_exercise_import(
         if let Some(mid) = media_id {
             let _ = store.borrow().save_exercises(mid, &outcome.parsed);
         }
-        apply_imported_exercises(ui, &mut st, outcome.parsed);
+        st.exercises = outcome.parsed;
+        st.user_answers.clear();
+        st.exercise_submitted = false;
+        st.manual_exercise_sync_mat = None;
+        let pos_ms = st
+            .engine
+            .as_ref()
+            .map(|e| e.shared().pos_ms())
+            .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
+        update_exercise_sync(ui, &mut st, pos_ms);
+        refresh_exercise_ui(ui, &st);
     }
-    ui.set_show_exercise_modal(false);
-    ui.set_exercise_import_error("".into());
-    ui.set_exercise_import_notice("".into());
-    ui.set_exercise_import_warning(outcome.warning.into());
-    ui.set_exercise_import_text("".into());
-    ui.set_exercise_import_loading(false);
-    ui.set_main_tab(1);
-    ui.set_status(outcome.status.into());
-}
-
-fn apply_imported_exercises(ui: &MainWindow, st: &mut GuiState, parsed: Vec<MaterialExercise>) {
-    st.exercises = parsed;
-    st.user_answers.clear();
-    st.exercise_submitted = false;
-    st.manual_exercise_sync_mat = None;
-    let pos_ms = st
-        .engine
-        .as_ref()
-        .map(|e| e.shared().pos_ms())
-        .unwrap_or_else(|| ui.get_position().max(0.0).round() as u64);
-    update_exercise_sync(ui, st, pos_ms);
-    refresh_exercise_ui(ui, st);
+    crate::tianjin_merge::finish_import_modal_ui(ui, &outcome.warning, &outcome.status);
 }
 
 fn update_exercise_sync(ui: &MainWindow, st: &mut GuiState, pos_ms: u64) {

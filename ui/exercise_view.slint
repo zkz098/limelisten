@@ -223,7 +223,13 @@ export component ExerciseView inherits Rectangle {
                 text: root.presentation-mode ? (root.submitted ? "隐藏答案" : "显示答案") : (root.submitted ? "重新作答" : "交卷核对");
                 primary: !root.submitted;
                 btn-height: 30px;
-                clicked => { root.toggle-submitted(); }
+                clicked => {
+                    if !root.presentation-mode && root.submitted {
+                        root.reset-exam();
+                    } else {
+                        root.toggle-submitted();
+                    }
+                }
             }
             if root.questions.length > 0 || root.presentation-mode : RiButton {
                 text: root.presentation-mode ? "退出演示 (Esc)" : "演示模式";

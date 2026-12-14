@@ -8,7 +8,7 @@ use lime_tts::{
     POCKET_DEFAULT_VOICE_ID, POCKET_PRESET_VOICES, POCKET_SAMPLE_RATE, PRESET_VOICES,
 };
 use slint::ComponentHandle as _;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -493,6 +493,9 @@ fn build_limeword_from_list(
             push_dl_status(ui_weak, format!("预推理导出: {}/{total} ({pct}%)", idx + 1));
         }
     }
+    if pack.is_empty() {
+        return Err("未能成功合成任何单词音频，请检查本地 TTS 引擎状态".into());
+    }
     pack.save_to_path(output_path).map_err(|e| e.to_string())?;
     Ok(pack.len())
 }
@@ -682,7 +685,7 @@ pub(crate) fn download_and_extract_ort(ui_weak: &slint::Weak<MainWindow>) -> Res
     let archive_path = dir.join("ort.whl");
     download_with_mirrors(
         ui_weak,
-        "ONNX Runtime (1/3)",
+        "ONNX Runtime",
         paths::ORT_ARCHIVE_URLS,
         &archive_path,
         paths::ORT_ARCHIVE_BYTES,
@@ -726,13 +729,11 @@ pub(crate) fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), Strin
                 .to_os_string();
             dest_dir.join(fname)
         };
-        let mut out =
-            std::fs::File::create(&target).map_err(|e| format!("创建目标文件失败: {e}"))?;
         let mut buf = Vec::new();
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("解压失败: {e}"))?;
-        out.write_all(&buf).map_err(|e| format!("写入失败: {e}"))?;
+        crate::download::write_bytes_atomic(&target, &buf)?;
     }
     if found_main {
         Ok(())

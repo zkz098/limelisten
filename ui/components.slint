@@ -205,7 +205,36 @@ export component SubtitleStage inherits Rectangle {
     VerticalLayout {
         padding: 16px;
         spacing: 12px;
-        if root.show-transcript : ScrollView {
+        if root.show-transcript && root.lines.length == 0 : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-subtle;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border-light;
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                RiIcon {
+                    icon: Ri.captions;
+                    icon-size: 36px;
+                    icon-color: Theme.text-muted;
+                }
+                Text {
+                    text: "暂无字幕内容";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "打开音频文件后，点击右上角「转写字幕」即可生成逐词卡拉 OK 原文";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        if root.show-transcript && root.lines.length > 0 : ScrollView {
             VerticalLayout {
                 alignment: start;
                 spacing: 12px;
