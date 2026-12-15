@@ -10,11 +10,13 @@ pub mod engine;
 pub mod oneshot;
 pub mod render;
 pub mod resample;
+pub mod source;
 pub mod stretch;
 
 pub use engine::{Engine, Shared};
 pub use oneshot::OneShotPlayer;
 pub use render::{render, write_wav, RenderOptions};
+pub use source::AudioInput;
 
 /// 音频文件基本信息。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,17 +26,23 @@ pub struct AudioInfo {
     pub duration_ms: u64,
 }
 
-/// 用 symphonia probe 读取时长/采样率/声道数（不解码全文件）。
+/// 用 symphonia probe 读取时长/采样率/声道数（不解码全文件；自动支持 `.limepack` 切片直读）。
 pub fn probe(path: &Path) -> Result<AudioInfo> {
+    let input = AudioInput::from_path(path)?;
+    probe_input(&input)
+}
+
+/// 从已解析的 `AudioInput` 读取音频基本信息。
+pub fn probe_input(input: &AudioInput) -> Result<AudioInfo> {
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
 
-    let file = std::fs::File::open(path).map_err(|e| Error::Io(e.to_string()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let (source, ext) = input.open_media_source()?;
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext.as_deref() {
         hint.with_extension(ext);
     }
     let format = symphonia::default::get_probe()

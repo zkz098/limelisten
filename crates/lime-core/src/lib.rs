@@ -16,6 +16,8 @@ pub enum Error {
     Store(String),
     #[error("limed: {0}")]
     Limed(String),
+    #[error("pack: {0}")]
+    Pack(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -27,11 +29,13 @@ pub mod exercise_ocr;
 pub mod exercise_parser;
 pub mod exercise_section;
 pub mod limed;
+pub mod pack;
 pub mod pdf;
 pub use exercise::{ExerciseQuestion, MaterialExercise};
 pub use exercise_mode::ExerciseMode;
 pub use exercise_parser::ExerciseParser;
 pub use limed::{find_accompanying_audio, find_matching_limed, LimedFile, LimedMeta};
+pub use pack::{is_pack_path, LimePack, PackAudioSlice, PackInspection, PackManifest};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Media {

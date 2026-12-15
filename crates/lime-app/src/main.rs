@@ -18,6 +18,7 @@ mod download;
 mod exercise_sync;
 mod gui;
 mod ocr;
+mod pack_io;
 mod paths;
 mod pdf_import;
 mod tianjin_merge;
@@ -119,6 +120,20 @@ fn main() -> anyhow::Result<()> {
                 .expect("用法: limelisten --show-limed <limed文件>");
             cli::cmd_show_limed(f)
         }
+        Some("--pack") => {
+            let f = args
+                .get(1)
+                .expect("用法: limelisten --pack <音频> [输出.limepack]");
+            let out = args.get(2).map(|s| s.as_str());
+            pack_io::cmd_export_pack(f, out)?;
+            Ok(())
+        }
+        Some("--show-pack") => {
+            let f = args
+                .get(1)
+                .expect("用法: limelisten --show-pack <课包.limepack>");
+            pack_io::cmd_show_pack(f)
+        }
         Some("--chapters") => {
             let f = args.get(1).expect("用法: limelisten --chapters <音频>");
             cli::cmd_chapters(f)
@@ -175,12 +190,14 @@ fn main() -> anyhow::Result<()> {
                  --transcribe <音频> [句数]  只跑 ASR 链路\n\
                  --limed <音频>              预切分与转译并打包为同名 .limed 缓存\n\
                  --show-limed <limed文件>    查看 .limed 缓存内容\n\
+                 --pack <音频> [输出]        打包单文件便携课程包 (.limepack)\n\
+                 --show-pack <课包>          查看 .limepack 课程包内容\n\
                  --build-limeword <输入> <输出.limeword> [音色]  预推理生成离线带读词库\n\
                  --chapters <音频>           打印本地库两级章节树（核对章节顺序）\n\
                  --bench [音频]              Whisper 转写性能测速 (3:1 标准与防卡死熔断)\n\
                  --playtest <音频>           播放引擎自测\n\
                  --tools                     打印 whisper/模型定位\n\
-                 <音频|limed>               直接启动界面并载入该文件"
+                 <音频|limed|limepack>      直接启动界面并载入该文件"
             );
             Ok(())
         }

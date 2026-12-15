@@ -16,9 +16,11 @@ use crate::{
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lime_audio::Engine;
 use lime_core::{
-    find_accompanying_audio, find_matching_limed, normalize_chapters, Chapter, ChapterSource,
-    ExerciseMode, ExerciseQuestion, LimedFile, LimedMeta, MaterialExercise, Sentence, Word,
+    find_accompanying_audio, normalize_chapters, Chapter, ChapterSource, ExerciseMode,
+    ExerciseQuestion, MaterialExercise, Sentence, Word,
 };
+#[cfg(test)]
+use lime_core::{LimedFile, LimedMeta};
 use lime_store::{MediaItem, MediaUpsert, ProgressSaver, Store};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
@@ -757,8 +759,10 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let Some(path) = rfd::FileDialog::new()
                 .add_filter(
-                    "音频 / LIMED缓存",
-                    &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "limed"],
+                    "音频 / 课包 / LIMED缓存",
+                    &[
+                        "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "limed", "limepack",
+                    ],
                 )
                 .pick_file()
             else {
@@ -853,67 +857,24 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         });
     }
 
-    // ---------------- 保存 .limed ----------------
+    // ---------------- 保存 .limed（若当前是 .limepack 则原地更新课包） ----------------
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_save_limed(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let (path, info, chapters, sentences, exercises) = {
-                let st = state.borrow();
-                let Some(path) = st.path.clone() else {
-                    ui.set_status("未打开音频".into());
-                    return;
-                };
-                let Some(core) = st.core.as_ref() else {
-                    ui.set_status("无可保存数据".into());
-                    return;
-                };
-                (
-                    path,
-                    core.info,
-                    core.chapters.clone(),
-                    st.sentences.clone(),
-                    st.exercises.clone(),
-                )
-            };
-            if chapters.is_empty() && sentences.is_empty() && exercises.is_empty() {
-                ui.set_status("无可保存数据".into());
-                return;
+            if let Some(ui) = ui_weak.upgrade() {
+                handle_save_project(&ui, &state.borrow());
             }
-            let meta = LimedMeta {
-                audio_filename: path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                duration_ms: info.duration_ms,
-                sample_rate: info.sample_rate,
-                channels: info.channels,
-                file_size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                version: 1,
-                generator: format!("limelisten {}", env!("CARGO_PKG_VERSION")),
-                // 解码参数指纹：未来再改 whisper 参数时，旧 .limed 的字幕会自动失效
-                asr_fp: crate::cli::asr_params_fingerprint().unwrap_or_default(),
-            };
-            let limed = LimedFile::new(meta, chapters, sentences).with_exercises(exercises);
-            let target = path.with_extension("limed");
-            match limed.save(&target) {
-                Ok(()) => {
-                    ui.set_status(
-                        format!(
-                            "已保存 {}",
-                            target.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                        .into(),
-                    );
-                }
-                Err(e) => {
-                    ui.set_status(format!("保存失败: {e}").into());
-                }
+        });
+    }
+
+    // ---------------- 导出单文件便携课包 (.limepack) ----------------
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_export_pack(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                handle_export_pack(&ui, &state.borrow());
             }
         });
     }
@@ -2290,10 +2251,10 @@ fn load_or_analyze_media(
         st.manual_exercise_sync_mat = None;
     }
 
-    // ① 优先检查是否有符合同名 .limed 预切分转译缓存
+    // ① 优先检查 .limepack 内嵌数据或同目录 .limed 预切分转译缓存
     let mut cache_hit = false;
-    if let Some((_limed_path, limed)) =
-        find_matching_limed(&path, info.duration_ms, Some(size as u64))
+    if let Some(limed) =
+        crate::pack_io::load_cached_limed(ui, &path, info.duration_ms, Some(size as u64))
     {
         cache_hit = true;
         // 外部工具改过的 `.limed` 也可能顺序错乱，统一规范化；字幕要过转写指纹：
@@ -2522,6 +2483,40 @@ fn subtitle_cache_stale(cached_fp: Option<&str>, full: bool) -> bool {
     }
 }
 
+fn handle_save_project(ui: &MainWindow, st: &GuiState) {
+    let info = st.core.as_ref().map(|c| c.info);
+    let chapters = st
+        .core
+        .as_ref()
+        .map(|c| c.chapters.clone())
+        .unwrap_or_default();
+    crate::pack_io::save_project_ui(
+        ui,
+        st.path.clone(),
+        info,
+        chapters,
+        st.sentences.clone(),
+        st.exercises.clone(),
+    );
+}
+
+fn handle_export_pack(ui: &MainWindow, st: &GuiState) {
+    let info = st.core.as_ref().map(|c| c.info);
+    let chapters = st
+        .core
+        .as_ref()
+        .map(|c| c.chapters.clone())
+        .unwrap_or_default();
+    crate::pack_io::export_pack_ui(
+        ui,
+        st.path.clone(),
+        info,
+        chapters,
+        st.sentences.clone(),
+        st.exercises.clone(),
+    );
+}
+
 /// 扫描文件夹里的音频并读取时长（后台线程执行，避免卡 UI）。
 fn scan_audio_folder(dir: &Path) -> Vec<ScannedAudio> {
     let mut found = Vec::new();
@@ -2538,7 +2533,7 @@ fn scan_audio_folder(dir: &Path) -> Vec<ScannedAudio> {
                 .to_ascii_lowercase();
             if !matches!(
                 ext.as_str(),
-                "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus"
+                "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "limepack"
             ) {
                 continue;
             }

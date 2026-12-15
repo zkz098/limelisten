@@ -1,5 +1,6 @@
 //! 解码：symphonia → 交错 f32，支持 seek（用于单题循环与题间跳转）。
 
+use crate::source::AudioInput;
 use lime_core::{Error, Result};
 use std::path::Path;
 
@@ -22,10 +23,15 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).map_err(|e| Error::Io(e.to_string()))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let input = AudioInput::from_path(path)?;
+        Self::open_input(&input)
+    }
+
+    pub fn open_input(input: &AudioInput) -> Result<Self> {
+        let (source, ext) = input.open_media_source()?;
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = ext.as_deref() {
             hint.with_extension(ext);
         }
         let format = symphonia::default::get_probe()

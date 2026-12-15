@@ -27,7 +27,17 @@ fn worker_loop_produces_and_recycles() {
     let sh = shared.clone();
     let p = path.clone();
     let worker = std::thread::spawn(move || {
-        worker_loop(&p, &sh, tx, recycle_rx, cmd_rx, 48_000, 1, 0).unwrap();
+        worker_loop(
+            &AudioInput::File(p.clone()),
+            &sh,
+            tx,
+            recycle_rx,
+            cmd_rx,
+            48_000,
+            1,
+            0,
+        )
+        .unwrap();
     });
 
     let mut got = 0usize;
@@ -94,7 +104,17 @@ fn worker_loop_starts_at_specified_position() {
     let sh = shared.clone();
     let p = path.clone();
     let worker = std::thread::spawn(move || {
-        worker_loop(&p, &sh, tx, recycle_rx, cmd_rx, 48_000, 1, 1000).unwrap();
+        worker_loop(
+            &AudioInput::File(p.clone()),
+            &sh,
+            tx,
+            recycle_rx,
+            cmd_rx,
+            48_000,
+            1,
+            1000,
+        )
+        .unwrap();
     });
 
     let mut got = 0usize;
@@ -141,7 +161,17 @@ fn worker_loop_exits_when_stream_fails_with_full_queue() {
     let sh = shared.clone();
     let p = path.clone();
     let worker = std::thread::spawn(move || {
-        worker_loop(&p, &sh, tx, recycle_rx, cmd_rx, 48_000, 1, 0).unwrap();
+        worker_loop(
+            &AudioInput::File(p.clone()),
+            &sh,
+            tx,
+            recycle_rx,
+            cmd_rx,
+            48_000,
+            1,
+            0,
+        )
+        .unwrap();
     });
 
     std::thread::sleep(Duration::from_millis(80));

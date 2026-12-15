@@ -13,6 +13,7 @@ mod helpers;
 
 use crate::decode::Decoder;
 use crate::resample::LinearResampler;
+use crate::source::AudioInput;
 use crate::stretch::{Stretcher, BLOCK_FRAMES};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -20,7 +21,7 @@ use helpers::{
     normalize_channels, send_block_checked, step_draining_eof, update_pos_and_triggers, DrainStep,
     SendOutcome, TriggerAction,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,9 +128,15 @@ impl Engine {
         Self::new_at(path, 0)
     }
 
-    /// 打开文件并从指定的毫秒位置建立输出流。
+    /// 打开文件并从指定的毫秒位置建立输出流（自动支持 `.limepack` 切片直读）。
     pub fn new_at(path: &Path, start_pos_ms: u64) -> Result<Self> {
-        let info = crate::probe(path)?;
+        let input = AudioInput::from_path(path)?;
+        Self::new_at_input(&input, start_pos_ms)
+    }
+
+    /// 从已解析的 `AudioInput` 建立输出流。
+    pub fn new_at_input(input: &AudioInput, start_pos_ms: u64) -> Result<Self> {
+        let info = crate::probe_input(input)?;
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -173,12 +180,12 @@ impl Engine {
             .map_err(|e| Error::Decode(format!("stream play: {e}")))?;
 
         let sh = shared.clone();
-        let path_buf: PathBuf = path.to_path_buf();
+        let worker_input = input.clone();
         let worker = std::thread::Builder::new()
             .name("lime-transport".into())
             .spawn(move || {
                 if let Err(e) = worker_loop(
-                    &path_buf,
+                    &worker_input,
                     &sh,
                     tx,
                     recycle_rx,
@@ -383,7 +390,7 @@ where
 /// 输出 Vec 由回调通过 `recycle_rx` 归还后再用，稳态下**每块不再有堆分配**。
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    path: &Path,
+    input: &AudioInput,
     shared: &Arc<Shared>,
     tx: Sender<(u64, Vec<f32>)>,
     recycle_rx: Receiver<Vec<f32>>,
@@ -392,7 +399,7 @@ fn worker_loop(
     device_channels: usize,
     start_pos_ms: u64,
 ) -> Result<()> {
-    let mut dec = Decoder::open(path)?;
+    let mut dec = Decoder::open_input(input)?;
     let src_rate = dec.sample_rate;
     let src_ch = dec.channels;
     let rate_scale = src_rate as f64 / device_rate as f64;
