@@ -118,6 +118,7 @@ export component MainWindow inherits Window {
     in-out property <bool> has-exercises: false;
     in-out property <bool> exercise-submitted: false;
     in-out property <bool> exercise-presentation-mode: false;
+    in-out property <float> exercise-presentation-font-scale: 100.0;
     in-out property <bool> show-exercise-modal: false;
     in-out property <int> exercise-modal-tab: 0;
     in-out property <string> exercise-import-text: "";
@@ -823,6 +824,7 @@ export component MainWindow inherits Window {
                                 has-exercises: root.has-exercises;
                                 warning-message: root.exercise-import-warning;
                                 presentation-mode <=> root.exercise-presentation-mode;
+                                presentation-font-scale: root.exercise-presentation-font-scale;
                                 select-option(num, opt) => { root.select-question-option(num, opt); }
                                 toggle-submitted() => { root.toggle-exercise-submitted(); }
                                 reset-exam() => { root.reset-exercise-exam(); }
@@ -847,6 +849,7 @@ export component MainWindow inherits Window {
                                     has-exercises: root.has-exercises;
                                     warning-message: root.exercise-import-warning;
                                     presentation-mode <=> root.exercise-presentation-mode;
+                                presentation-font-scale: root.exercise-presentation-font-scale;
                                     select-option(num, opt) => { root.select-question-option(num, opt); }
                                     toggle-submitted() => { root.toggle-exercise-submitted(); }
                                     reset-exam() => { root.reset-exercise-exam(); }
@@ -955,6 +958,40 @@ export component MainWindow inherits Window {
                             Slider {
                                 horizontal-stretch: 1; value: root.position; minimum: 0; maximum: max(root.duration, 1);
                                 changed => { root.seek-to(self.value); }
+                            }
+                            Rectangle { width: 1px; height: 22px; background: Theme.border-light; }
+                            Text {
+                                text: "字号";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Slider {
+                                width: 110px;
+                                minimum: 75;
+                                maximum: 160;
+                                step: 5;
+                                value: root.exercise-presentation-font-scale;
+                                changed => { root.exercise-presentation-font-scale = Math.round(self.value); }
+                            }
+                            Rectangle {
+                                width: 46px;
+                                height: 26px;
+                                border-radius: 6px;
+                                background: reset-font-touch.has-hover ? Theme.bg-subtle : transparent;
+                                Text {
+                                    text: Math.round(root.exercise-presentation-font-scale) + "%";
+                                    color: Math.round(root.exercise-presentation-font-scale) != 100 ? Theme.primary-text : Theme.text-main;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                reset-font-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.exercise-presentation-font-scale = 100.0; }
+                                }
                             }
                         }
                     }
