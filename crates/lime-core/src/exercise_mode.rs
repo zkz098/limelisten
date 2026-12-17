@@ -60,6 +60,10 @@ impl ExerciseMode {
         if t.contains("听力") || t.to_ascii_lowercase().contains("listening") {
             return false;
         }
+        // 听力题干和选项正文不应误触发跨部分截断（如 "writing" / "reading comprehension"）
+        if is_listening_item_line(t) {
+            return false;
+        }
         const STOP_KEYWORDS: &[&str] = &[
             "单项填空",
             "单项选择",
@@ -331,6 +335,20 @@ fn group_cet_questions(
     ExerciseParser::split_questions_evenly(questions, known_material_count)
 }
 
+fn is_listening_item_line(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'A'..=b'D') && matches!(b[1], b'.' | b')') {
+        return true;
+    }
+    if t.ends_with('?') || t.ends_with('？') {
+        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() < t.len() && rest.starts_with(['.', ')', '、']) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +460,15 @@ mod tests {
             .check_completeness_warning(&parsed_ok, 5)
             .expect("should warn when questions < materials");
         assert!(warn_mat.contains("5 段材料"));
+    }
+
+    #[test]
+    fn stop_keywords_ignore_question_stems_and_option_lines() {
+        assert!(!ExerciseMode::TianjinGaokao
+            .is_non_listening_section("10. What does the man say about Jane Austen's writing?"));
+        assert!(!ExerciseMode::TianjinGaokao
+            .is_non_listening_section("B. Learn reading comprehension."));
+        assert!(ExerciseMode::TianjinGaokao.is_non_listening_section("第三部分 写作"));
+        assert!(ExerciseMode::TianjinGaokao.is_non_listening_section("Reading Comprehension"));
     }
 }

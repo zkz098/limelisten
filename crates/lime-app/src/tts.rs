@@ -708,15 +708,18 @@ pub(crate) fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), Strin
         let Ok(name) = entry.name().map(|s| s.to_string()) else {
             continue;
         };
+        let lower = name.to_ascii_lowercase();
         let is_main = if cfg!(windows) {
-            name.ends_with("/onnxruntime.dll") || name == "onnxruntime.dll"
+            lower.ends_with("/onnxruntime.dll") || lower == "onnxruntime.dll"
         } else {
             name.contains("onnxruntime/capi/libonnxruntime.so")
         };
-        let is_shared_provider = name.ends_with("onnxruntime_providers_shared.dll")
-            || name.ends_with("libonnxruntime_providers_shared.so");
+        let is_companion_lib = lower.ends_with("onnxruntime_providers_shared.dll")
+            || lower.ends_with("libonnxruntime_providers_shared.so")
+            || lower.ends_with("/directml.dll")
+            || lower == "directml.dll";
 
-        if !is_main && !is_shared_provider {
+        if !is_main && !is_companion_lib {
             continue;
         }
         let target = if is_main {

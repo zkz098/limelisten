@@ -1,0 +1,228 @@
+use super::*;
+
+#[test]
+fn repairs_circled_options_and_missing_question_numbers() {
+    let raw = "\
+试卷Ａ
+听下面五段对话。每段对话仅读一遍。
+What is Karen doing?
+O Creating digital art. ③ Signing up for a competition.O Reading news on the Internet.
+How long can a presentation be?
+A Within 15 minutes. ③ Within 20 minutes.  Within 30 minutes.
+? Where does the conversation take place?
+O In a school. B In a shop. O In Michelle's house.
+① What is Lucy?
+A A student. ③ A teacher. O A salesperson.
+Useful Words and Phrases
+intensity /in'tensoti/ 紧张
+";
+    let fixed = normalize_ocr_exercise_text(raw);
+    assert!(fixed.contains("1. What is Karen doing?"));
+    assert!(fixed.contains(
+        "A. Creating digital art.  B. Signing up for a competition.  C. Reading news on the Internet."
+    ));
+    assert!(fixed.contains("2. How long can a presentation be?"));
+    assert!(fixed.contains("A. Within 15 minutes.  B. Within 20 minutes.  C. Within 30 minutes."));
+    assert!(fixed.contains("3. Where does the conversation take place?"));
+    assert!(fixed.contains("4. What is Lucy?"));
+    assert!(!fixed.contains("Useful Words"));
+}
+
+#[test]
+fn parses_page_ranges_and_splits_papers() {
+    assert_eq!(parse_page_range("", 36).unwrap(), None);
+    assert_eq!(parse_page_range("1-2, 4", 36).unwrap(), Some(vec![0, 1, 3]));
+    let papers = split_ocr_papers("封面\n试卷A\n1. Q1?\n试卷B\n1. Q2?\n");
+    assert_eq!(papers.len(), 2);
+    assert_eq!(papers[0].0, "试卷A");
+    assert_eq!(papers[1].0, "试卷B");
+}
+
+#[test]
+fn footer_skips_until_page_break_or_next_exam_set() {
+    let raw = "\
+高考英语听力模拟试题
+试卷A
+What is Karen doing?
+A Reading. B Writing. C Running.
+Useful Words and Phrases
+intensity 紧张
+\x0c
+5. What are the speakers talking about?
+A A friend. B A plan. C A gift.
+Useful Words and Phrases
+strategy 策略
+模拟试题
+2
+高考英语听力模拟试题
+试卷 A
+What is the woman doing?
+A Asking the way. B Giving directions. C Running.
+";
+    let fixed = normalize_ocr_exercise_text(raw);
+    assert!(!fixed.contains("intensity"));
+    assert!(!fixed.contains("strategy"));
+    assert!(fixed.contains("2. What are the speakers talking about?"));
+    assert!(fixed.contains("1. What is the woman doing?"));
+
+    let papers = split_ocr_papers(&fixed);
+    assert_eq!(papers.len(), 2);
+    assert_eq!(papers[0].0, "模拟试题1 试卷A");
+    assert_eq!(papers[1].0, "模拟试题2 试卷A");
+}
+
+#[test]
+fn builds_catalog_and_matches_audio_filename_precisely() {
+    let h = |text: &str, y_ratio: f32| PageHeaderHit {
+        text: text.to_string(),
+        y_ratio,
+    };
+    let pages = vec![
+        vec![h("高考英语听力模拟试题", 0.12), h("试卷 A", 0.16)],
+        vec![h("模拟试题", 0.03), h("试卷 B", 0.54)],
+        vec![h("宝典", 0.03)],
+        vec![
+            h("2", 0.08),
+            h("高考英语听力模拟试题", 0.12),
+            h("试卷 A", 0.16),
+        ],
+        vec![h("模拟试题", 0.03), h("试卷 B", 0.52)],
+        vec![h("宝典", 0.03)],
+    ];
+    let catalog = build_pdf_catalog(&pages);
+    assert_eq!(catalog.len(), 4);
+    assert_eq!(catalog[0].title, "模拟试题1 试卷A (P1-2)");
+    assert_eq!((catalog[0].start_page, catalog[0].end_page), (0, 1));
+    assert_eq!(catalog[1].title, "模拟试题1 试卷B (P2-3)");
+    assert_eq!((catalog[1].start_page, catalog[1].end_page), (1, 2));
+    assert_eq!(catalog[2].title, "模拟试题2 试卷A (P4-5)");
+    assert_eq!((catalog[2].start_page, catalog[2].end_page), (3, 4));
+    assert_eq!(catalog[3].title, "模拟试题2 试卷B (P5-6)");
+    assert_eq!((catalog[3].start_page, catalog[3].end_page), (4, 5));
+
+    let keys: Vec<&str> = vec!["模拟试题1 试卷A", "模拟试题1 试卷B", "模拟试题10 试卷A"];
+    assert_eq!(
+        pick_best_paper_index(&keys, "008 模拟试题1 试卷B 英美.mp3"),
+        1
+    );
+    assert_eq!(pick_best_paper_index(&keys, "026 模拟试题10 试卷A.mp3"), 2);
+    assert_eq!(pick_best_paper_index(&keys, "008 模拟试题1 试卷A.mp3"), 0);
+}
+
+#[test]
+fn normalizes_v6_running_headers_circled_glyphs_and_sticky_boundaries() {
+    let raw = "\
+模拟试题 1
+试卷A
+第一节
+1. What is the competition about?
+A. Winning a competition.Reading books.  © C. Learning coding.
+8. © Why did the boy leave?
+A. Terrible.⑤ Expensive.  B. Healthy.
+9. Θ What does Mr. Smith do?
+A. He went to U.S. Army.  B. center.BAt home.
+10. ☺ How did they go?
+A. Bus.
+B. Train.
+C. Taxi.
+024
+节
+宝典
+模拟试题第三部分
+11. What time does the train leave?
+";
+    let norm = normalize_ocr_exercise_text(raw);
+    assert!(
+        !norm.contains("第三部分"),
+        "running header should strip 第三部分 stop keyword:\n{norm}"
+    );
+    assert!(
+        norm.contains("A. Winning a competition.  B. Reading books.  C. Learning coding."),
+        "{norm}"
+    );
+    assert!(norm.contains("2. Why did the boy leave?"), "{norm}");
+    assert!(
+        norm.contains("A. Terrible.  B. Expensive.  C. Healthy."),
+        "{norm}"
+    );
+    assert!(norm.contains("3. What does Mr. Smith do?"), "{norm}");
+    assert!(
+        norm.contains("A. He went to U.S. Army.  B. center.  C. At home."),
+        "{norm}"
+    );
+    assert!(norm.contains("4. How did they go?"), "{norm}");
+    assert!(
+        norm.contains("5. What time does the train leave?"),
+        "{norm}"
+    );
+    assert!(
+        !norm.contains("024"),
+        "zero-padded page number should drop:\n{norm}"
+    );
+    assert!(
+        !norm.contains("D. 节") && !norm.contains("D. 宝典"),
+        "{norm}"
+    );
+}
+
+#[test]
+fn normalizes_split_headers_numeric_options_and_misread_circled_markers() {
+    let raw = "\
+模拟试题 1
+试卷A
+第一节
+1. How far is the town?
+A. 40 kilometers.  60 kilometers. © 100 kilometers.
+2. How much is the ticket?
+A. $2.60.  $3.40. © $3.50.
+3. How many kids does she have?
+A. 1. 02. 03.
+4. How much is it for a child?
+A. $2. 0$15. © $50.
+5. How long will he stay?
+A. 4 nights. 6 nights. 8 nights.
+6. What is the price?
+A. $20.  B. B$12.50. © $7.50.
+模拟试题
+第三部分
+7. What is their relationship?
+A. Classmates. - Mother and son.  B. Teacher and student.
+8. How did he feel?
+A. Pleased. 6 Embarrassed.  B. In a shop. 8 At the entrance.
+9. What was it?
+A. -  B. way of recycling.  C. BA kind of old junk.
+C. uip over 绊;绊倒
+10. What does she do?
+A. Doctor.  B. Nurse.  C. Teacher.
+C. U宝典
+Uefulrdsd Ph
+run /ran/ drop off
+";
+    let norm = normalize_ocr_exercise_text(raw);
+    assert!(!norm.contains("第三部分"), "{norm}");
+    assert!(
+        norm.contains("A. 40 kilometers.  B. 60 kilometers.  C. 100 kilometers."),
+        "{norm}"
+    );
+    assert!(norm.contains("A. $2.60.  B. $3.40.  C. $3.50."), "{norm}");
+    assert!(norm.contains("A. 1.  B. 2.  C. 3."), "{norm}");
+    assert!(norm.contains("A. $2.  B. $15.  C. $50."), "{norm}");
+    assert!(
+        norm.contains("A. 4 nights.  B. 6 nights.  C. 8 nights."),
+        "{norm}"
+    );
+    assert!(norm.contains("A. $20.  B. $12.50.  C. $7.50."), "{norm}");
+    assert!(
+        norm.contains("A. Classmates.  B. Mother and son.  C. Teacher and student."),
+        "{norm}"
+    );
+    assert!(norm.contains("A. Pleased.  B. Embarrassed."), "{norm}");
+    assert!(norm.contains("C. In a shop."), "{norm}");
+    assert!(
+        norm.contains("A. way of recycling.  B. A kind of old junk."),
+        "{norm}"
+    );
+    assert!(!norm.contains("绊;绊倒"), "{norm}");
+    assert!(!norm.contains("U宝典"), "{norm}");
+    assert!(!norm.contains("drop off"), "{norm}");
+}

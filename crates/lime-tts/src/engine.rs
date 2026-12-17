@@ -61,6 +61,33 @@ pub fn is_vc_runtime_error(msg: &str) -> bool {
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 static ORT_ENV_INIT: Mutex<()> = Mutex::new(());
 
+#[cfg(windows)]
+fn preload_companion_dlls(dylib_path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let Some(dir) = dylib_path.parent() else {
+        return;
+    };
+    for name in ["DirectML.dll", "onnxruntime_providers_shared.dll"] {
+        let p = dir.join(name);
+        if !p.is_file() {
+            continue;
+        }
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: NUL-terminated UTF-16 absolute path; module stays loaded for process lifetime
+        // so onnxruntime.dll resolves our bundled DirectML.dll instead of an outdated System32 copy.
+        unsafe {
+            let _ = LoadLibraryW(wide.as_ptr());
+        }
+    }
+}
+
 pub fn ensure_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
     if let Some(env) = ORT_ENV.get() {
         return Ok(env);
@@ -80,6 +107,8 @@ pub fn ensure_ort_env(dylib_path: &Path) -> Result<&'static Environment> {
     if !vc_runtime_available() {
         return Err(Error::Tts(vc_runtime_missing_message()));
     }
+    #[cfg(windows)]
+    preload_companion_dlls(dylib_path);
     let builder = ort::init_from(dylib_path).map_err(|e| {
         let msg = e.to_string();
         if is_vc_runtime_error(&msg) {

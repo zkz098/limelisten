@@ -144,3 +144,309 @@ fn real_pdf_two_stage_catalog_and_ondemand_when_present() {
         .expect("load 模拟试题12 试卷A");
     check_15_questions(&paper_12a, "模拟试题12 试卷A");
 }
+
+#[test]
+fn dynamic_rec_chunking_respects_ratio_and_max_batch() {
+    let mk = |rec_w: u32| RecItem {
+        page_idx: 0,
+        row_idx: 0,
+        col_idx: 0,
+        bbox: TextBox {
+            x0: 0,
+            y0: 0,
+            x1: 10,
+            y1: 10,
+        },
+        rec_w,
+    };
+    let mut widths = vec![92, 92, 96, 120, 150, 180];
+    widths.extend(std::iter::repeat_n(180, 15));
+    let items: Vec<RecItem> = widths.into_iter().map(mk).collect();
+
+    assert_eq!(next_rec_chunk_end(&items, 0, REC_BATCH_SIZE), 2);
+    assert_eq!(next_rec_chunk_end(&items, 2, REC_BATCH_SIZE), 3);
+    assert_eq!(next_rec_chunk_end(&items, 3, REC_BATCH_SIZE), 5);
+    assert_eq!(
+        next_rec_chunk_end(&items, 5, REC_BATCH_SIZE),
+        5 + REC_BATCH_SIZE
+    );
+}
+
+#[test]
+fn rec_batch_align_width_uses_64px_buckets_for_directml_and_preserves_short_headers() {
+    assert_eq!(rec_batch_align_width(92, true, 92, true), 92);
+    assert_eq!(rec_batch_align_width(130, true, 120, true), 192);
+    assert_eq!(rec_batch_align_width(130, false, 92, true), 192);
+    assert_eq!(rec_batch_align_width(130, false, 92, false), 136);
+}
+
+#[test]
+fn extract_ort_dylib_extracts_directml_and_shared_provider_dlls() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join(format!("lime_ort_dml_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let whl_path = tmp.join("test_ort.whl");
+    {
+        let f = std::fs::File::create(&whl_path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in [
+            ("onnxruntime/capi/onnxruntime.dll", b"main-win".as_slice()),
+            (
+                "onnxruntime/capi/libonnxruntime.so",
+                b"main-linux".as_slice(),
+            ),
+            ("onnxruntime/capi/DirectML.dll", b"dml-dll".as_slice()),
+            (
+                "onnxruntime/capi/onnxruntime_providers_shared.dll",
+                b"shared-dll".as_slice(),
+            ),
+            (
+                "onnxruntime/capi/libonnxruntime_providers_shared.so",
+                b"shared-so".as_slice(),
+            ),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    let dest = tmp.join(crate::paths::ORT_DYLIB_NAME);
+    crate::tts::extract_ort_dylib(&whl_path, &dest).expect("extract ort dylib");
+    assert!(dest.is_file());
+    assert_eq!(std::fs::read(tmp.join("DirectML.dll")).unwrap(), b"dml-dll");
+    assert_eq!(
+        std::fs::read(tmp.join("onnxruntime_providers_shared.dll")).unwrap(),
+        b"shared-dll"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ocr_model_tier_and_hybrid_resolution() {
+    use crate::paths::OcrModelTier;
+    use crate::pdf_import::resolve_ocr_tiers_from_spec;
+
+    assert_eq!(OcrModelTier::V6Small.id(), "v6-small");
+    assert_eq!(OcrModelTier::V6Medium.id(), "v6-medium");
+    assert_eq!(OcrModelTier::V4Mobile.id(), "v4-mobile");
+    assert_eq!(
+        OcrModelTier::V6Small.det_filename(),
+        "PP-OCRv6_det_small.onnx"
+    );
+    assert_eq!(
+        OcrModelTier::V6Small.rec_filename(),
+        "PP-OCRv6_rec_small.onnx"
+    );
+    assert_eq!(
+        OcrModelTier::V6Medium.det_filename(),
+        "PP-OCRv6_det_medium.onnx"
+    );
+    assert_eq!(
+        OcrModelTier::V6Medium.rec_filename(),
+        "PP-OCRv6_rec_medium.onnx"
+    );
+
+    assert_eq!(
+        resolve_ocr_tiers_from_spec(Some("v4-mobile")),
+        (OcrModelTier::V4Mobile, OcrModelTier::V4Mobile)
+    );
+    assert_eq!(
+        resolve_ocr_tiers_from_spec(Some("v6-small")),
+        (OcrModelTier::V6Small, OcrModelTier::V6Small)
+    );
+    assert_eq!(
+        resolve_ocr_tiers_from_spec(Some("v6-medium")),
+        (OcrModelTier::V6Medium, OcrModelTier::V6Medium)
+    );
+    assert_eq!(
+        resolve_ocr_tiers_from_spec(Some("hybrid")),
+        (OcrModelTier::V6Small, OcrModelTier::V6Medium)
+    );
+    assert_eq!(
+        resolve_ocr_tiers_from_spec(None),
+        (OcrModelTier::V6Small, OcrModelTier::V6Small)
+    );
+}
+
+#[test]
+fn real_pdf_progressive_catalog_when_present() {
+    let pdf_path = Path::new("../../听力宝典题目1-12.pdf");
+    if !pdf_path.is_file() {
+        return;
+    }
+    let pdf_cache_dir = crate::paths::cache_dir().join("pdf_ocr");
+    if let Ok(rd) = std::fs::read_dir(&pdf_cache_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("catalog_v1_")
+                || s.starts_with("page_v1_")
+                || s.starts_with("catalog_v2_")
+                || s.starts_with("page_v2_")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let synth_audio =
+        Path::new("008 2026版高考英语听力宝典强化训练 天津版-模拟试题1 试卷A 英美.mp3");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let t0 = std::time::Instant::now();
+    let mut ttfb = None;
+    let mut initial_res = None;
+    let mut completed_entries = None;
+
+    crate::pdf_import::load_exercise_source_progressive(
+        pdf_path,
+        "",
+        true,
+        Some(synth_audio),
+        &cancel,
+        |_| {},
+        |src| {
+            ttfb = Some(t0.elapsed());
+            initial_res = Some(src);
+        },
+        |_path, entries| {
+            completed_entries = Some(entries);
+        },
+    )
+    .expect("progressive catalog load");
+    let total_elapsed = t0.elapsed();
+
+    let Some(crate::pdf_import::LoadedExerciseSource::PdfCatalog {
+        entries: partial_entries,
+        initial_idx,
+        initial_text,
+        catalog_complete,
+        ..
+    }) = initial_res
+    else {
+        panic!("expected PdfCatalog for 36-page PDF");
+    };
+    assert!(!catalog_complete, "expected early-stop partial catalog");
+    assert_eq!(initial_idx, 0);
+    assert_eq!(partial_entries[initial_idx].match_key, "模拟试题1 试卷A");
+
+    let parsed = crate::tianjin_merge::parse_exercises_for_mode(
+        &initial_text,
+        8,
+        ExerciseMode::TianjinGaokao,
+    );
+    let total_q: usize = parsed.iter().map(|m| m.questions.len()).sum();
+    assert_eq!(total_q, 15, "模拟试题1 试卷A should have 15 questions");
+    for m in &parsed {
+        for q in &m.questions {
+            assert_eq!(q.options.len(), 3, "Q{} options: {:?}", q.num, q.options);
+        }
+    }
+
+    let full_entries = completed_entries.expect("expected background catalog completion");
+    assert_eq!(full_entries.len(), 24, "entries: {full_entries:?}");
+    assert_eq!(full_entries[0].match_key, "模拟试题1 试卷A");
+    assert_eq!(full_entries[23].match_key, "模拟试题12 试卷B");
+    eprintln!(
+        "[bench] progressive PDF catalog: TTFB={:.3}s, full_catalog={:.3}s (partial_entries={})",
+        ttfb.unwrap().as_secs_f64(),
+        total_elapsed.as_secs_f64(),
+        partial_entries.len()
+    );
+}
+
+#[test]
+#[ignore = "full 24-paper x 15-question x 3-option OCR audit against local PDF"]
+fn audit_all_24_papers_when_present() {
+    let pdf_path = Path::new("../../听力宝典题目1-12.pdf");
+    assert!(pdf_path.is_file(), "missing test PDF at {:?}", pdf_path);
+
+    let pdf_cache_dir = crate::paths::cache_dir().join("pdf_ocr");
+    if let Ok(rd) = std::fs::read_dir(&pdf_cache_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("catalog_v") || s.starts_with("page_v") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let tier_label =
+        std::env::var("LIMELISTEN_OCR_TIER").unwrap_or_else(|_| "default(hybrid)".to_string());
+    let t0 = std::time::Instant::now();
+    let loaded = crate::pdf_import::load_exercise_source(pdf_path, "", true, None, |_| {})
+        .expect("full catalog load");
+    let catalog_elapsed = t0.elapsed();
+    let crate::pdf_import::LoadedExerciseSource::PdfCatalog { entries, .. } = loaded else {
+        panic!("[{tier_label}] expected PdfCatalog for 36-page PDF");
+    };
+    assert_eq!(
+        entries.len(),
+        24,
+        "[{tier_label}] expected 24 catalog entries, got {}",
+        entries.len()
+    );
+
+    let t_body = std::time::Instant::now();
+    let mut failures = Vec::new();
+    let mut ok_papers = 0usize;
+    let mut total_questions = 0usize;
+    let mut total_options = 0usize;
+    for entry in &entries {
+        let text = match crate::pdf_import::load_catalog_paper(pdf_path, entry, |_| {}) {
+            Ok(t) => t,
+            Err(e) => {
+                failures.push(format!("{}: load error {e}", entry.match_key));
+                continue;
+            }
+        };
+        let parsed =
+            crate::tianjin_merge::parse_exercises_for_mode(&text, 8, ExerciseMode::TianjinGaokao);
+        let q_count: usize = parsed.iter().map(|m| m.questions.len()).sum();
+        let mut opt_count = 0usize;
+        let mut bad_qs = Vec::new();
+        for m in &parsed {
+            for q in &m.questions {
+                opt_count += q.options.len();
+                if q.options.len() != 3 || q.options.iter().any(|o| o.trim().is_empty()) {
+                    bad_qs.push(format!(
+                        "Q{}(opts={}, {:?})",
+                        q.num,
+                        q.options.len(),
+                        q.options
+                    ));
+                }
+            }
+        }
+        total_questions += q_count;
+        total_options += opt_count;
+        if q_count == 15 && bad_qs.is_empty() {
+            ok_papers += 1;
+        } else {
+            failures.push(format!(
+                "{} (p.{}-{}): qs={q_count}/15 bad={bad_qs:?}",
+                entry.match_key, entry.start_page, entry.end_page
+            ));
+        }
+    }
+    let body_elapsed = t_body.elapsed();
+    eprintln!(
+        "[audit:{tier_label}] catalog={:.3}s body_24={:.3}s ok={ok_papers}/24 qs={total_questions}/360 opts={total_options}/1080 failures={}",
+        catalog_elapsed.as_secs_f64(),
+        body_elapsed.as_secs_f64(),
+        failures.len()
+    );
+    for f in &failures {
+        eprintln!("[audit:{tier_label} FAIL] {f}");
+    }
+    assert!(
+        failures.is_empty(),
+        "[{tier_label}] {} paper(s) failed audit:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

@@ -355,10 +355,10 @@ fn finalize_catalog_titles(entries: &mut [PdfPaperEntry]) {
     }
 }
 
-/// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标（避免 `模拟试题1` 误命中 `模拟试题10`）。
-pub fn pick_best_paper_index(keys: &[&str], audio_name: &str) -> usize {
+/// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标及置信分值（避免 `模拟试题1` 误命中 `模拟试题10`）。
+pub fn pick_best_paper_with_score(keys: &[&str], audio_name: &str) -> (usize, u32) {
     if keys.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let audio_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(audio_name)).to_ascii_lowercase();
     let audio_set = extract_tagged_number(&audio_norm, "模拟试题");
@@ -393,7 +393,12 @@ pub fn pick_best_paper_index(keys: &[&str], audio_name: &str) -> usize {
             best_idx = idx;
         }
     }
-    best_idx
+    (best_idx, best_score)
+}
+
+/// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标（避免 `模拟试题1` 误命中 `模拟试题10`）。
+pub fn pick_best_paper_index(keys: &[&str], audio_name: &str) -> usize {
+    pick_best_paper_with_score(keys, audio_name).0
 }
 
 fn collapse_ascii_ws(s: &str) -> String {
@@ -465,6 +470,11 @@ impl OcrNormState {
             return;
         }
         let norm_line = normalize_fullwidth_ascii(line);
+        if matches!(norm_line.as_str(), "第三部分" | "第三邮分" | "每三部分")
+            && out.last().is_some_and(|l| l == "模拟试题")
+        {
+            return;
+        }
         if is_ocr_footer_heading(&norm_line) {
             self.skipping_footer = true;
             self.in_question = false;
@@ -482,7 +492,11 @@ impl OcrNormState {
             }
             self.in_question = false;
             self.next_opt_idx = 0;
-            out.push(norm_line);
+            if norm_line.starts_with("模拟试题") && parse_numbered_mock(&norm_line).is_none() {
+                out.push("模拟试题".to_string());
+            } else {
+                out.push(norm_line);
+            }
             return;
         }
         self.push_body_line(norm_line, out);
@@ -497,6 +511,18 @@ impl OcrNormState {
             return;
         }
         if self.in_question && !is_chinese_instruction(&norm_line) {
+            if norm_line.len() >= 2
+                && norm_line.starts_with('0')
+                && norm_line.chars().all(|c| c.is_ascii_digit())
+            {
+                return;
+            }
+            if norm_line
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            {
+                return;
+            }
             if self.next_opt_idx >= 3 && norm_line.chars().all(|c| c.is_ascii_digit()) {
                 return;
             }
@@ -537,10 +563,20 @@ fn normalize_fullwidth_ascii(s: &str) -> String {
 fn is_ocr_footer_heading(line: &str) -> bool {
     let compact: String = line
         .chars()
-        .filter(|c| !c.is_whitespace())
+        .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    compact.starts_with("usefulwords") || compact.starts_with("wordsandphrases")
+    compact.starts_with("usefulwords")
+        || compact.starts_with("wordsandphrases")
+        || ((compact.contains("phrases")
+            || compact.contains("phases")
+            || compact.contains("prases"))
+            && (compact.contains("usef")
+                || compact.contains("usf")
+                || compact.contains("word")
+                || compact.contains("ward")))
+        || (compact.starts_with("ue") && compact.contains("rd") && compact.ends_with("ph"))
+        || compact == "uewordadp"
 }
 
 fn is_paper_or_section_heading(line: &str) -> bool {
@@ -567,7 +603,7 @@ fn try_parse_question_stem(line: &str, expected_q: u32, in_question: bool) -> Op
     // 1. 显式数字/圆圈/误识前缀 + 英文问句（以 ? 或 : 结尾，或明显是题干）
     static RE_CORRUPT_STEM: OnceLock<Regex> = OnceLock::new();
     let re = RE_CORRUPT_STEM.get_or_init(|| {
-        Regex::new(r"^(?:\d{1,2}\s*[.、):]?|[?？①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳O@])\s*([A-Z].+)$").unwrap()
+        Regex::new(r"^(?:\d{1,2}\s*[.、):]?\s*[©®Θ☺①-⑳]?|[?？①-⑳©®Θ☺O@])\s*([A-Z].+)$").unwrap()
     });
     if let Some(caps) = re.captures(line) {
         let body = caps.get(1)?.as_str().trim();
@@ -592,18 +628,25 @@ fn looks_like_question_body(s: &str) -> bool {
     trimmed.ends_with('?') || trimmed.ends_with('？')
 }
 
+fn is_ocr_circled_marker(c: char) -> bool {
+    matches!(c, '©' | '®' | 'Θ' | '☺') || ('①'..='⑳').contains(&c)
+}
+
 fn starts_with_option_marker(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() >= 2 && matches!(b[0], b'A'..=b'D') && matches!(b[1], b' ' | b'.') {
         return true;
     }
-    s.starts_with("O ") || s.starts_with("@ ") || s.starts_with('③')
+    s.starts_with("O ")
+        || s.starts_with("@ ")
+        || s.chars().next().is_some_and(is_ocr_circled_marker)
 }
 
 fn split_ocr_options(line: &str, next_opt_idx: &mut usize) -> Vec<String> {
     static RE_SPLIT: OnceLock<Regex> = OnceLock::new();
-    let re =
-        RE_SPLIT.get_or_init(|| Regex::new(r"(?:^|\s+)(?:[A-D][.、\s]\s*|[O@]\s+|③\s*)").unwrap());
+    let re = RE_SPLIT.get_or_init(|| {
+        Regex::new(r"(?:^|\s+)(?:(?:[©®Θ☺①-⑳]\s+)?[A-D][.、\s]\s*|[O@]\s+|[©®Θ☺①-⑳]\s*)").unwrap()
+    });
 
     let mut raw_parts: Vec<String> = Vec::new();
     let mut last = 0usize;
@@ -643,24 +686,69 @@ fn split_ocr_options(line: &str, next_opt_idx: &mut usize) -> Vec<String> {
     out
 }
 
+fn is_abbreviation_before_dot(prefix: &str) -> bool {
+    let token = prefix.rsplit([' ', '\t']).next().unwrap_or("");
+    if token.is_empty() {
+        return true;
+    }
+    if token.len() == 1 && token.chars().all(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "prof"
+            | "st"
+            | "no"
+            | "vs"
+            | "jr"
+            | "sr"
+            | "a.m"
+            | "p.m"
+            | "u.s"
+            | "u.k"
+            | "e.g"
+            | "i.e"
+    )
+}
+
 fn split_sentence_options(part: &str, out: &mut Vec<String>) {
     let mut start = 0usize;
     let bytes = part.as_bytes();
     let mut i = 0usize;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'.' && (bytes[i + 1] == b' ' || matches!(bytes[i + 1], b'O' | b'@')) {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j < bytes.len() && (bytes[j].is_ascii_uppercase() || matches!(bytes[j], b'O' | b'@'))
-            {
+    while i + 2 <= bytes.len() {
+        if bytes[i] == b'.' && !is_abbreviation_before_dot(&part[..i]) {
+            let after = &part[i + 1..];
+            let trimmed = after.trim_start_matches(' ');
+            let had_space = trimmed.len() < after.len();
+            let prev_lower = part[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_lowercase());
+            let next_char = trimmed.chars().next();
+            let is_boundary = match next_char {
+                Some(c) if is_ocr_circled_marker(c) || matches!(c, 'O' | '@') => true,
+                Some(c) if c.is_ascii_uppercase() => had_space || prev_lower,
+                Some(c) if had_space && (c.is_ascii_digit() || c == '$') => true,
+                Some('-' | '?')
+                    if had_space
+                        && trimmed[1..]
+                            .trim_start()
+                            .starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if is_boundary {
                 let seg = part[start..=i].trim();
                 if !seg.is_empty() {
                     out.push(seg.to_string());
                 }
-                start = j;
-                i = j;
+                start = part.len() - trimmed.len();
+                i = start;
                 continue;
             }
         }
@@ -673,127 +761,34 @@ fn split_sentence_options(part: &str, out: &mut Vec<String>) {
 }
 
 fn strip_sticky_option_prefix(s: &str) -> &str {
+    let s =
+        s.trim_start_matches(|c: char| matches!(c, 'O' | '@' | ' ') || is_ocr_circled_marker(c));
+    if s == "-" {
+        return "";
+    }
     let bytes = s.as_bytes();
     if bytes.len() >= 3
+        && matches!(bytes[0], b'-' | b'?' | b'0' | b'6' | b'8')
+        && bytes[1] == b' '
+        && bytes[2].is_ascii_uppercase()
+    {
+        return &s[2..];
+    }
+    if bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1].is_ascii_digit() || bytes[1] == b'$') {
+        return &s[1..];
+    }
+    if bytes.len() >= 3
         && matches!(bytes[0], b'A'..=b'D')
-        && bytes[1].is_ascii_uppercase()
-        && bytes[2].is_ascii_lowercase()
+        && ((bytes[1].is_ascii_uppercase()
+            && (bytes[2].is_ascii_lowercase()
+                || (matches!(bytes[1], b'A' | b'I') && bytes[2] == b' ')))
+            || bytes[1] == b'$')
     {
         return &s[1..];
     }
-    s.trim_start_matches(['O', '@', '③', '①', '②', '④', ' '])
+    s
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repairs_circled_options_and_missing_question_numbers() {
-        let raw = "\
-试卷Ａ
-听下面五段对话。每段对话仅读一遍。
-What is Karen doing?
-O Creating digital art. ③ Signing up for a competition.O Reading news on the Internet.
-How long can a presentation be?
-A Within 15 minutes. ③ Within 20 minutes.  Within 30 minutes.
-? Where does the conversation take place?
-O In a school. B In a shop. O In Michelle's house.
-① What is Lucy?
-A A student. ③ A teacher. O A salesperson.
-Useful Words and Phrases
-intensity /in'tensoti/ 紧张
-";
-        let fixed = normalize_ocr_exercise_text(raw);
-        assert!(fixed.contains("1. What is Karen doing?"));
-        assert!(fixed.contains("A. Creating digital art.  B. Signing up for a competition.  C. Reading news on the Internet."));
-        assert!(fixed.contains("2. How long can a presentation be?"));
-        assert!(
-            fixed.contains("A. Within 15 minutes.  B. Within 20 minutes.  C. Within 30 minutes.")
-        );
-        assert!(fixed.contains("3. Where does the conversation take place?"));
-        assert!(fixed.contains("4. What is Lucy?"));
-        assert!(!fixed.contains("Useful Words"));
-    }
-
-    #[test]
-    fn parses_page_ranges_and_splits_papers() {
-        assert_eq!(parse_page_range("", 36).unwrap(), None);
-        assert_eq!(parse_page_range("1-2, 4", 36).unwrap(), Some(vec![0, 1, 3]));
-        let papers = split_ocr_papers("封面\n试卷A\n1. Q1?\n试卷B\n1. Q2?\n");
-        assert_eq!(papers.len(), 2);
-        assert_eq!(papers[0].0, "试卷A");
-        assert_eq!(papers[1].0, "试卷B");
-    }
-
-    #[test]
-    fn footer_skips_until_page_break_or_next_exam_set() {
-        let raw = "\
-高考英语听力模拟试题
-试卷A
-What is Karen doing?
-A Reading. B Writing. C Running.
-Useful Words and Phrases
-intensity 紧张
-\x0c
-5. What are the speakers talking about?
-A A friend. B A plan. C A gift.
-Useful Words and Phrases
-strategy 策略
-模拟试题
-2
-高考英语听力模拟试题
-试卷 A
-What is the woman doing?
-A Asking the way. B Giving directions. C Running.
-";
-        let fixed = normalize_ocr_exercise_text(raw);
-        assert!(!fixed.contains("intensity"));
-        assert!(!fixed.contains("strategy"));
-        assert!(fixed.contains("2. What are the speakers talking about?"));
-        assert!(fixed.contains("1. What is the woman doing?"));
-
-        let papers = split_ocr_papers(&fixed);
-        assert_eq!(papers.len(), 2);
-        assert_eq!(papers[0].0, "模拟试题1 试卷A");
-        assert_eq!(papers[1].0, "模拟试题2 试卷A");
-    }
-
-    #[test]
-    fn builds_catalog_and_matches_audio_filename_precisely() {
-        let h = |text: &str, y_ratio: f32| PageHeaderHit {
-            text: text.to_string(),
-            y_ratio,
-        };
-        let pages = vec![
-            vec![h("高考英语听力模拟试题", 0.12), h("试卷 A", 0.16)],
-            vec![h("模拟试题", 0.03), h("试卷 B", 0.54)],
-            vec![h("宝典", 0.03)],
-            vec![
-                h("2", 0.08),
-                h("高考英语听力模拟试题", 0.12),
-                h("试卷 A", 0.16),
-            ],
-            vec![h("模拟试题", 0.03), h("试卷 B", 0.52)],
-            vec![h("宝典", 0.03)],
-        ];
-        let catalog = build_pdf_catalog(&pages);
-        assert_eq!(catalog.len(), 4);
-        assert_eq!(catalog[0].title, "模拟试题1 试卷A (P1-2)");
-        assert_eq!((catalog[0].start_page, catalog[0].end_page), (0, 1));
-        assert_eq!(catalog[1].title, "模拟试题1 试卷B (P2-3)");
-        assert_eq!((catalog[1].start_page, catalog[1].end_page), (1, 2));
-        assert_eq!(catalog[2].title, "模拟试题2 试卷A (P4-5)");
-        assert_eq!((catalog[2].start_page, catalog[2].end_page), (3, 4));
-        assert_eq!(catalog[3].title, "模拟试题2 试卷B (P5-6)");
-        assert_eq!((catalog[3].start_page, catalog[3].end_page), (4, 5));
-
-        let keys: Vec<&str> = vec!["模拟试题1 试卷A", "模拟试题1 试卷B", "模拟试题10 试卷A"];
-        assert_eq!(
-            pick_best_paper_index(&keys, "008 模拟试题1 试卷B 英美.mp3"),
-            1
-        );
-        assert_eq!(pick_best_paper_index(&keys, "026 模拟试题10 试卷A.mp3"), 2);
-        assert_eq!(pick_best_paper_index(&keys, "008 模拟试题1 试卷A.mp3"), 0);
-    }
-}
+#[path = "exercise_ocr_tests.rs"]
+mod tests;

@@ -76,20 +76,7 @@ enum Msg {
         msg: String,
     },
     FolderScanned(Vec<ScannedAudio>),
-    ExerciseImportProgress {
-        req_id: u64,
-        text: String,
-    },
-    ExerciseFileLoaded {
-        req_id: u64,
-        file_name: String,
-        result: Result<crate::pdf_import::LoadedExerciseSource, String>,
-    },
-    PdfPaperLoaded {
-        req_id: u64,
-        idx: usize,
-        result: Result<String, String>,
-    },
+    PdfEvent(crate::pdf_import::PdfUiEvent),
     ExerciseImportPrepared {
         req_id: u64,
         media_id: Option<i64>,
@@ -150,6 +137,7 @@ struct GuiState {
     whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
     ocr_papers: Vec<(String, String)>,
     pdf_catalog: Option<(PathBuf, Vec<lime_core::exercise_ocr::PdfPaperEntry>)>,
+    pdf_bg_cancel: Option<Arc<AtomicBool>>,
     ocr_req_gen: u64,
     transcribe_cancel: Option<Arc<AtomicBool>>,
 }
@@ -187,6 +175,7 @@ impl Default for GuiState {
             whisper_check: None,
             ocr_papers: Vec::new(),
             pdf_catalog: None,
+            pdf_bg_cancel: None,
             ocr_req_gen: 0,
             transcribe_cancel: None,
         }
@@ -1470,6 +1459,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
             st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+            cancel_pdf_bg(&mut st);
             ui.set_show_exercise_modal(false);
             ui.set_exercise_import_error("".into());
             ui.set_exercise_import_notice("".into());
@@ -1963,26 +1953,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        Msg::ExerciseImportProgress { req_id, text } => {
-                            if state.borrow().ocr_req_gen == req_id {
-                                ui.set_exercise_import_notice(text.clone().into());
-                                ui.set_status(text.into());
-                            }
-                        }
-                        Msg::ExerciseFileLoaded {
-                            req_id,
-                            file_name,
-                            result,
-                        } => {
-                            handle_exercise_file_loaded(&ui, &state, req_id, file_name, result);
-                        }
-                        Msg::PdfPaperLoaded {
-                            req_id,
-                            idx,
-                            result,
-                        } => {
-                            handle_pdf_paper_loaded(&ui, &state, req_id, idx, result);
-                        }
+                        Msg::PdfEvent(ev) => handle_pdf_event(&ui, &state, ev),
                         Msg::ExerciseImportPrepared {
                             req_id,
                             media_id,
@@ -3033,9 +3004,12 @@ fn handle_pick_exercise_file(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, tx:
         .to_string();
     let listening_only = ui.get_exercise_listening_only();
     let page_range = ui.get_exercise_pdf_page_range().to_string();
+    let cancel = Arc::new(AtomicBool::new(false));
     let (audio_path, req_id) = {
         let mut st = state.borrow_mut();
         st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+        cancel_pdf_bg(&mut st);
+        st.pdf_bg_cancel = Some(Arc::clone(&cancel));
         (st.path.clone(), st.ocr_req_gen)
     };
     ui.set_exercise_import_error("".into());
@@ -3043,23 +3017,18 @@ fn handle_pick_exercise_file(ui: &MainWindow, state: &Rc<RefCell<GuiState>>, tx:
     ui.set_exercise_import_loading(true);
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = crate::pdf_import::load_exercise_source(
+        crate::pdf_import::load_exercise_source_for_ui(
             &path,
             &page_range,
             listening_only,
             audio_path.as_deref(),
-            |msg| {
-                let _ = tx.send(Msg::ExerciseImportProgress {
-                    req_id,
-                    text: msg.to_string(),
-                });
+            &cancel,
+            req_id,
+            &file_name,
+            move |ev| {
+                let _ = tx.send(Msg::PdfEvent(ev));
             },
         );
-        let _ = tx.send(Msg::ExerciseFileLoaded {
-            req_id,
-            file_name,
-            result,
-        });
     });
 }
 
@@ -3098,89 +3067,47 @@ fn handle_select_ocr_paper(
     ui.set_exercise_import_loading(true);
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = crate::pdf_import::load_catalog_paper(&pdf_path, &entry, |msg| {
-            let _ = tx.send(Msg::ExerciseImportProgress {
-                req_id,
-                text: msg.to_string(),
-            });
-        });
-        let _ = tx.send(Msg::PdfPaperLoaded {
+        crate::pdf_import::load_catalog_paper_for_ui(
+            &pdf_path,
+            &entry,
             req_id,
-            idx: idx_usize,
-            result,
-        });
+            idx_usize,
+            move |ev| {
+                let _ = tx.send(Msg::PdfEvent(ev));
+            },
+        );
     });
 }
 
-fn handle_exercise_file_loaded(
-    ui: &MainWindow,
-    state: &Rc<RefCell<GuiState>>,
-    req_id: u64,
-    file_name: String,
-    result: Result<crate::pdf_import::LoadedExerciseSource, String>,
-) {
-    if state.borrow().ocr_req_gen != req_id {
-        return;
-    }
-    ui.set_exercise_import_loading(false);
-    match result {
-        Ok(loaded) => {
-            let mut st = state.borrow_mut();
-            let audio_path = st.path.clone();
-            let GuiState {
-                ocr_papers,
-                pdf_catalog,
-                ..
-            } = &mut *st;
-            crate::pdf_import::apply_loaded_exercise_source(
-                ui,
-                ocr_papers,
-                pdf_catalog,
-                audio_path.as_deref(),
-                &file_name,
-                loaded,
-            );
-        }
-        Err(e) => {
-            ui.set_exercise_import_notice("".into());
-            ui.set_exercise_import_error(format!("读取 {file_name} 失败：{e}").into());
-            let is_pdf = file_name.to_ascii_lowercase().ends_with(".pdf");
-            ui.set_status(
-                if is_pdf {
-                    "PDF 文档读取失败"
-                } else {
-                    "Word 文档读取失败"
-                }
-                .into(),
-            );
-            if lime_tts::is_vc_runtime_error(&e) {
-                crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
-            }
-        }
+fn cancel_pdf_bg(st: &mut GuiState) {
+    if let Some(cancel) = st.pdf_bg_cancel.take() {
+        cancel.store(true, Ordering::Relaxed);
     }
 }
 
-fn handle_pdf_paper_loaded(
+fn handle_pdf_event(
     ui: &MainWindow,
     state: &Rc<RefCell<GuiState>>,
-    req_id: u64,
-    idx: usize,
-    result: Result<String, String>,
+    ev: crate::pdf_import::PdfUiEvent,
 ) {
-    if state.borrow().ocr_req_gen != req_id {
-        return;
-    }
-    ui.set_exercise_import_loading(false);
-    match result {
-        Ok(text) => {
-            let mut st = state.borrow_mut();
-            crate::pdf_import::apply_loaded_catalog_paper(ui, &mut st.ocr_papers, idx, text);
-        }
-        Err(e) => {
-            ui.set_exercise_import_error(format!("识别所选试卷失败：{e}").into());
-            ui.set_status("所选试卷识别失败".into());
-        }
-    }
+    let mut st = state.borrow_mut();
+    let audio_path = st.path.clone();
+    let GuiState {
+        ocr_req_gen,
+        ocr_papers,
+        pdf_catalog,
+        pdf_bg_cancel,
+        ..
+    } = &mut *st;
+    crate::pdf_import::handle_pdf_ui_event(
+        ui,
+        *ocr_req_gen,
+        audio_path.as_deref(),
+        ocr_papers,
+        pdf_catalog,
+        pdf_bg_cancel,
+        ev,
+    );
 }
 
 fn handle_submit_exercise_import(
@@ -3197,6 +3124,7 @@ fn handle_submit_exercise_import(
     let (req_id, media_id, chapters, audio_path) = {
         let mut st = state.borrow_mut();
         st.ocr_req_gen = st.ocr_req_gen.wrapping_add(1);
+        cancel_pdf_bg(&mut st);
         (
             st.ocr_req_gen,
             st.media_id,
