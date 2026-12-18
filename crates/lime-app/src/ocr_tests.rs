@@ -19,9 +19,10 @@ fn build_bgr_nchw_normalizes_and_orders_bgr() {
         2,
         2,
     );
-    assert!((arr[[0, 0, 0, 0]] - (128.0 * 2.0 / 255.0 - 1.0)).abs() < 1e-5);
-    assert!((arr[[0, 1, 0, 0]] + 1.0).abs() < 1e-5);
-    assert!((arr[[0, 2, 0, 0]] - 1.0).abs() < 1e-5);
+    assert_eq!(arr.len(), 3 * 2 * 2);
+    assert!((arr[0] - (128.0 * 2.0 / 255.0 - 1.0)).abs() < 1e-5);
+    assert!((arr[4] + 1.0).abs() < 1e-5);
+    assert!((arr[8] - 1.0).abs() < 1e-5);
 }
 
 #[test]
@@ -173,56 +174,10 @@ fn dynamic_rec_chunking_respects_ratio_and_max_batch() {
 }
 
 #[test]
-fn rec_batch_align_width_uses_64px_buckets_for_directml_and_preserves_short_headers() {
-    assert_eq!(rec_batch_align_width(92, true, 92, true), 92);
-    assert_eq!(rec_batch_align_width(130, true, 120, true), 192);
-    assert_eq!(rec_batch_align_width(130, false, 92, true), 192);
-    assert_eq!(rec_batch_align_width(130, false, 92, false), 136);
-}
-
-#[test]
-fn extract_ort_dylib_extracts_directml_and_shared_provider_dlls() {
-    use std::io::Write;
-    let tmp = std::env::temp_dir().join(format!("lime_ort_dml_test_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    let whl_path = tmp.join("test_ort.whl");
-    {
-        let f = std::fs::File::create(&whl_path).unwrap();
-        let mut zip = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default();
-        for (name, data) in [
-            ("onnxruntime/capi/onnxruntime.dll", b"main-win".as_slice()),
-            (
-                "onnxruntime/capi/libonnxruntime.so",
-                b"main-linux".as_slice(),
-            ),
-            ("onnxruntime/capi/DirectML.dll", b"dml-dll".as_slice()),
-            (
-                "onnxruntime/capi/onnxruntime_providers_shared.dll",
-                b"shared-dll".as_slice(),
-            ),
-            (
-                "onnxruntime/capi/libonnxruntime_providers_shared.so",
-                b"shared-so".as_slice(),
-            ),
-        ] {
-            zip.start_file(name, opts).unwrap();
-            zip.write_all(data).unwrap();
-        }
-        zip.finish().unwrap();
-    }
-
-    let dest = tmp.join(crate::paths::ORT_DYLIB_NAME);
-    crate::tts::extract_ort_dylib(&whl_path, &dest).expect("extract ort dylib");
-    assert!(dest.is_file());
-    assert_eq!(std::fs::read(tmp.join("DirectML.dll")).unwrap(), b"dml-dll");
-    assert_eq!(
-        std::fs::read(tmp.join("onnxruntime_providers_shared.dll")).unwrap(),
-        b"shared-dll"
-    );
-    let _ = std::fs::remove_dir_all(&tmp);
+fn rec_batch_align_width_preserves_short_headers_and_aligns_8px() {
+    assert_eq!(rec_batch_align_width(92, true, 92), 92);
+    assert_eq!(rec_batch_align_width(130, true, 120), 136);
+    assert_eq!(rec_batch_align_width(130, false, 92), 136);
 }
 
 #[test]

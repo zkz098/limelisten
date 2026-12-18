@@ -1,7 +1,6 @@
 //! OCR 图像解码、预处理（BGR NCHW 缩放归一化）、DB 后处理与 CTC 贪心解码。
 
 use image::{ImageFormat, RgbImage};
-use ndarray::Array4;
 use std::collections::VecDeque;
 
 pub(super) const DET_MAX_SIDE: u32 = 1024;
@@ -219,11 +218,11 @@ pub(super) fn write_bgr_nchw_into(
     }
 }
 
-/// 将原图裁剪区域双线性缩放到 `(dst_w, dst_h)` 并输出 BGR NCHW `(val/255 - 0.5) / 0.5`。
-pub(super) fn build_bgr_nchw(rgb: &RgbImage, crop: TextBox, dst_w: u32, dst_h: u32) -> Array4<f32> {
+/// 将原图裁剪区域双线性缩放到 `(dst_w, dst_h)` 并输出平铺 BGR NCHW `(val/255 - 0.5) / 0.5`。
+pub(super) fn build_bgr_nchw(rgb: &RgbImage, crop: TextBox, dst_w: u32, dst_h: u32) -> Vec<f32> {
     let mut data = vec![0.0f32; 3 * dst_h as usize * dst_w as usize];
     write_bgr_nchw_into(rgb, crop, dst_w, dst_h, dst_w as usize, &mut data);
-    Array4::from_shape_vec((1, 3, dst_h as usize, dst_w as usize), data).expect("exact NCHW shape")
+    data
 }
 
 pub(super) fn db_postprocess(prob: &[f32], w: usize, h: usize) -> Vec<TextBox> {

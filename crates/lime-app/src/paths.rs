@@ -373,15 +373,8 @@ pub fn whisper_build_installed(id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 本地 TTS（Phonon 31M 纯 Rust）与 OCR（ONNX Runtime）：绿色便携路径与一键下载配置
+// 本地 TTS（Phonon 31M 纯 Rust）与 OCR（rten 纯 Rust）：绿色便携路径与一键下载配置
 // ---------------------------------------------------------------------------
-
-/// 运行时动态库目录（供 OCR ONNX Runtime 使用）：`<产品根>/tools/tts`
-pub fn tts_tools_dir() -> PathBuf {
-    let d = product_root().join("tools").join("tts");
-    let _ = std::fs::create_dir_all(&d);
-    d
-}
 
 /// TTS 模型存放目录：`<产品根>/models/tts`
 pub fn tts_models_dir() -> PathBuf {
@@ -389,11 +382,6 @@ pub fn tts_models_dir() -> PathBuf {
     let _ = std::fs::create_dir_all(&d);
     d
 }
-
-#[cfg(windows)]
-pub const ORT_DYLIB_NAME: &str = "onnxruntime.dll";
-#[cfg(not(windows))]
-pub const ORT_DYLIB_NAME: &str = "libonnxruntime.so";
 
 pub const OCR_DET_FILENAME: &str = "ch_PP-OCRv4_det_infer.onnx";
 pub const OCR_REC_FILENAME: &str = "ch_PP-OCRv4_rec_infer.onnx";
@@ -484,11 +472,6 @@ pub const RAPIDOCR_WHL_URLS: &[&str] = &[
 ];
 pub const RAPIDOCR_WHL_BYTES: u64 = 15_500_000;
 
-pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
-    let rel = format!("tools/tts/{ORT_DYLIB_NAME}");
-    candidates(&rel).into_iter().find(|c| c.is_file())
-}
-
 /// Phonon 31M 英文模型包目录：`<产品根>/models/tts/phonon`
 pub fn phonon_models_dir() -> PathBuf {
     let d = product_root().join("models").join("tts").join("phonon");
@@ -563,26 +546,10 @@ pub fn find_limeword_packs() -> Vec<PathBuf> {
     out
 }
 
-/// 只要本地 ONNX 引擎就绪或存在 `.limeword` 预推理词库，即可启用单词带读。
+/// 只要本地 Phonon 引擎就绪或存在 `.limeword` 预推理词库，即可启用单词带读。
 pub fn tts_ready() -> bool {
     tts_installed() || !find_limeword_packs().is_empty()
 }
-
-#[cfg(windows)]
-pub const ORT_ARCHIVE_URLS: &[&str] = &[
-    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl",
-    "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl",
-];
-#[cfg(not(windows))]
-pub const ORT_ARCHIVE_URLS: &[&str] = &[
-    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-    "https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
-];
-
-#[cfg(windows)]
-pub const ORT_ARCHIVE_BYTES: u64 = 25_111_930;
-#[cfg(not(windows))]
-pub const ORT_ARCHIVE_BYTES: u64 = 27_780_211;
 
 /// 缓存/数据目录（分析中间产物：16k wav、whisper json）
 pub fn data_dir() -> PathBuf {

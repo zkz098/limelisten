@@ -4,46 +4,14 @@ use crate::{paths, MainWindow};
 use crossbeam_channel::Receiver;
 use lime_audio::OneShotPlayer;
 use lime_tts::{TtsConfig, TtsService, PHONON_DEFAULT_VOICE_ID};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn is_fatal_tts_error(msg: &str) -> bool {
-    lime_tts::is_vc_runtime_error(msg)
-        || msg.contains("ONNX Runtime")
-        || msg.contains("加载 Phonon")
+    msg.contains("加载 Phonon")
         || msg.contains("初始化 Phonon")
         || msg.contains("下载本地带读引擎")
         || msg.contains("下载本地推理引擎")
-}
-
-/// 当检测到缺失 VC++ 运行库导致本地 TTS 引擎无法加载时，弹出一次性引导提示框（不阻塞 UI 线程）。
-pub(crate) fn prompt_vc_runtime_once(ui_weak: &slint::Weak<MainWindow>) {
-    static VC_PROMPT_SHOWN: AtomicBool = AtomicBool::new(false);
-    if VC_PROMPT_SHOWN.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let ui_weak = ui_weak.clone();
-    std::thread::spawn(move || {
-        let res = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("缺少 VC++ 运行库 (x64)")
-            .set_description(
-                "单词/长句本地朗读 (ONNX Runtime) 依赖 Microsoft Visual C++ 2015-2022 运行库 (x64)。\n\n点击「确定」打开微软官方下载页（安装后重试即可）。",
-            )
-            .set_buttons(rfd::MessageButtons::OkCancel)
-            .show();
-        let open = res == rfd::MessageDialogResult::Ok;
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_tts_vc_missing(true);
-                ui.set_tts_status("缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64".into());
-                if open {
-                    ui.invoke_open_url(lime_tts::VC_REDIST_URL.into());
-                }
-            }
-        });
-    });
 }
 
 #[derive(Debug, Clone)]
@@ -261,9 +229,6 @@ fn handle_speak_once(
             Err(e) => {
                 let msg = e.to_string();
                 push_status(ui_weak, format!("带读失败: {msg}"));
-                if lime_tts::is_vc_runtime_error(&msg) {
-                    prompt_vc_runtime_once(ui_weak);
-                }
             }
         }
     }
@@ -484,9 +449,6 @@ fn step_read_session(
                 session.paused = false;
                 push_wr_state(ui_weak, -1, false, false, msg.clone());
                 push_status(ui_weak, msg.clone());
-                if lime_tts::is_vc_runtime_error(&msg) {
-                    prompt_vc_runtime_once(ui_weak);
-                }
                 return None;
             }
             push_wr_status(ui_weak, format!("跳过 `{preview}`: {msg}"));
@@ -661,10 +623,6 @@ mod tests {
 
     #[test]
     fn fatal_tts_error_stops_batch_reading() {
-        assert!(super::is_fatal_tts_error(
-            &lime_tts::vc_runtime_missing_message()
-        ));
-        assert!(super::is_fatal_tts_error("加载 ONNX Runtime 失败: error"));
         assert!(super::is_fatal_tts_error(
             "加载 Phonon 31M 模型目录失败: not found"
         ));

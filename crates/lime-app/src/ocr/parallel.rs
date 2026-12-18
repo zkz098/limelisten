@@ -22,13 +22,9 @@ pub(super) fn run_jpegs_parallel_batched<T: Send>(
         return Ok(Vec::new());
     }
     let batch_size = batch_size.max(1);
-    let (target_workers, worker_threads) = if engine.using_directml {
-        (1, 1)
-    } else {
-        worker_pool_config(total, batch_size)
-    };
+    let (target_workers, worker_threads) = worker_pool_config(total, batch_size);
     if target_workers > 1 {
-        let _ = engine.ensure_workers(target_workers, worker_threads);
+        engine.ensure_workers(target_workers, worker_threads);
     }
     let active_workers = target_workers.min(1 + engine.extra_workers.len());
     if active_workers <= 1 {

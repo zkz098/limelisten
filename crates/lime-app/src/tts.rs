@@ -8,7 +8,6 @@ use lime_tts::{
     PHONON_DEFAULT_VOICE_ID, PHONON_PRESET_VOICES, PHONON_SAMPLE_RATE,
 };
 use slint::ComponentHandle as _;
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -616,52 +615,4 @@ pub(crate) fn download_with_mirrors(
         }
     }
     Err(last_err)
-}
-
-pub(crate) fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(archive).map_err(|e| format!("打开压缩包失败: {e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 whl 失败: {e}"))?;
-    let mut found_main = false;
-    let dest_dir = dest.parent().unwrap_or_else(|| Path::new("."));
-
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("读取条目失败: {e}"))?;
-        let Ok(name) = entry.name().map(|s| s.to_string()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        let is_main = if cfg!(windows) {
-            lower.ends_with("/onnxruntime.dll") || lower == "onnxruntime.dll"
-        } else {
-            name.contains("onnxruntime/capi/libonnxruntime.so")
-        };
-        let is_companion_lib = lower.ends_with("onnxruntime_providers_shared.dll")
-            || lower.ends_with("libonnxruntime_providers_shared.so")
-            || lower.ends_with("/directml.dll")
-            || lower == "directml.dll";
-
-        if !is_main && !is_companion_lib {
-            continue;
-        }
-        let target = if is_main {
-            found_main = true;
-            dest.to_path_buf()
-        } else {
-            let fname = Path::new(&name)
-                .file_name()
-                .unwrap_or_default()
-                .to_os_string();
-            dest_dir.join(fname)
-        };
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("解压失败: {e}"))?;
-        crate::download::write_bytes_atomic(&target, &buf)?;
-    }
-    if found_main {
-        Ok(())
-    } else {
-        Err(format!("压缩包内未找到 {}", paths::ORT_DYLIB_NAME))
-    }
 }

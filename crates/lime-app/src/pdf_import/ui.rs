@@ -5,7 +5,6 @@ use super::{
     LoadedExerciseSource,
 };
 use lime_core::exercise_ocr::{split_ocr_papers, PdfPaperEntry};
-use slint::ComponentHandle;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,9 +158,6 @@ pub fn handle_pdf_ui_event(
                         }
                         .into(),
                     );
-                    if lime_tts::is_vc_runtime_error(&e) {
-                        crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
-                    }
                 }
             }
         }

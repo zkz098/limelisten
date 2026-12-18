@@ -1,8 +1,8 @@
-//! ONNX Runtime 动态库与 PP-OCRv4 模型下载、解压、Session 构建与并发 Worker 配置。
+//! PP-OCRv4 / PP-OCRv6 模型下载、解压、rten 模型加载与并发 Worker 配置。
 
 use crate::download::{curl_download, write_bytes_atomic};
 use crate::paths;
-use ort::session::{builder::GraphOptimizationLevel, Session};
+use rten::{Model, ModelOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -31,27 +31,6 @@ pub(super) fn ocr_intra_threads() -> usize {
     } else {
         (cores / 2).clamp(2, 4)
     }
-}
-
-pub(super) fn ensure_ort_available(on_status: &mut impl FnMut(&str)) -> Result<PathBuf, String> {
-    if let Some(p) = paths::find_onnxruntime_dylib() {
-        return Ok(p);
-    }
-    let dir = paths::tts_tools_dir();
-    let archive_path = dir.join("ort.whl");
-    download_any_mirror(
-        paths::ORT_ARCHIVE_URLS,
-        &archive_path,
-        paths::ORT_ARCHIVE_BYTES,
-        "ONNX Runtime",
-        on_status,
-    )?;
-    on_status("正在解压 ONNX Runtime…");
-    let dest = dir.join(paths::ORT_DYLIB_NAME);
-    let res = crate::tts::extract_ort_dylib(&archive_path, &dest);
-    let _ = std::fs::remove_file(&archive_path);
-    res?;
-    Ok(dest)
 }
 
 pub(super) fn ensure_ocr_models_for_tier(
@@ -187,77 +166,17 @@ fn extract_ocr_models(archive: &Path, det_dest: &Path, rec_dest: &Path) -> Resul
     }
 }
 
-pub(super) fn load_ocr_session_with_ep(
-    env: &ort::environment::Environment,
-    path: &Path,
-    threads: usize,
-    label: &str,
-) -> Result<(Session, bool), String> {
-    #[cfg(windows)]
-    if std::env::var("LIMELISTEN_OCR_CPU").ok().as_deref() != Some("1") {
-        match load_ocr_directml_session(env, path, threads, label) {
-            Ok(session) => return Ok((session, true)),
-            Err(e) => eprintln!("[ocr] {label} DirectML 不可用，回退 CPU: {e}"),
-        }
-    }
-    load_ocr_session(env, path, threads, label).map(|s| (s, false))
-}
-
-#[cfg(windows)]
-fn load_ocr_directml_session(
-    env: &ort::environment::Environment,
-    path: &Path,
-    threads: usize,
-    label: &str,
-) -> Result<Session, String> {
-    let ep = ort::ep::DirectML::default()
-        .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
-        .build()
-        .error_on_failure();
-    Session::builder(env)
-        .map_err(|e| format!("创建 OCR {label} SessionBuilder 失败: {e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| format!("设置 OCR 优化级别失败: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| format!("设置 OCR 线程数失败: {e}"))?
-        .with_inter_threads(1)
-        .map_err(|e| format!("设置 OCR inter 线程失败: {e}"))?
-        .with_parallel_execution(false)
-        .map_err(|e| format!("设置 OCR 并行模式失败: {e}"))?
-        .with_memory_pattern(false)
-        .map_err(|e| format!("关闭 OCR DirectML memory pattern 失败: {e}"))?
-        .with_execution_providers([ep])
-        .map_err(|e| format!("注册 OCR {label} DirectML EP 失败: {e}"))?
-        .commit_from_file(path)
-        .map_err(|e| format!("加载 OCR {label} DirectML 模型失败: {e}"))
-}
-
-fn load_ocr_session(
-    env: &ort::environment::Environment,
-    path: &Path,
-    threads: usize,
-    label: &str,
-) -> Result<Session, String> {
-    Session::builder(env)
-        .map_err(|e| format!("创建 OCR {label} SessionBuilder 失败: {e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| format!("设置 OCR 优化级别失败: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| format!("设置 OCR 线程数失败: {e}"))?
-        .with_inter_threads(1)
-        .map_err(|e| format!("设置 OCR inter 线程失败: {e}"))?
-        .with_parallel_execution(false)
-        .map_err(|e| format!("设置 OCR 并行模式失败: {e}"))?
-        .commit_from_file(path)
+pub(super) fn load_rten_model(path: &Path, label: &str) -> Result<Model, String> {
+    ModelOptions::with_all_ops()
+        .prepack_weights(true)
+        .load_file(path)
         .map_err(|e| format!("加载 OCR {label} 模型失败: {e}"))
 }
 
-pub(super) fn load_vocab_from_session(rec: &Session) -> Result<Vec<String>, String> {
-    let meta = rec
+pub(super) fn load_vocab_from_model(rec: &Model) -> Result<Vec<String>, String> {
+    let raw = rec
         .metadata()
-        .map_err(|e| format!("读取 OCR Rec 元数据失败: {e}"))?;
-    let raw = meta
-        .custom("character")
+        .get("character")
         .ok_or_else(|| "OCR Rec 模型缺少 character 字典元数据".to_string())?;
     let mut vocab = Vec::with_capacity(20000);
     vocab.push(String::new()); // 0 = CTC blank

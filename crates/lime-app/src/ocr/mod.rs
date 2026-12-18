@@ -1,22 +1,20 @@
-//! 基于 ONNX Runtime + PP-OCRv4（RapidOCR）的离线扫描版 PDF OCR 引擎。
+//! 基于纯 Rust `rten` + PP-OCRv4/v6 ONNX 模型的离线扫描版 PDF OCR 引擎。
 //!
-//! 直接复用项目已有的 `ort` 动态库加载机制；支持多页批量 Det、跨页动态分桶 Rec
-//! 以及多 Worker 页面级并发执行。
+//! 零 C++ / ONNX Runtime 动态库依赖；支持共享模型权重的多 Worker 页面级并发、
+//! 多页批量 Det 以及跨页动态分桶 Rec。
 
 mod models;
 mod parallel;
 mod preprocess;
 
 use image::RgbImage;
-use ndarray::Array4;
-use ort::session::Session;
-use ort::value::TensorRef;
-use std::path::{Path, PathBuf};
+use rten::{Model, RunOptions, ThreadPool, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 use models::{
-    ensure_ocr_models_for_tier, ensure_ort_available, load_ocr_session_with_ep,
-    load_vocab_from_session, ocr_intra_threads, DET_BATCH_SIZE,
+    ensure_ocr_models_for_tier, load_rten_model, load_vocab_from_model, ocr_intra_threads,
+    DET_BATCH_SIZE,
 };
 use parallel::run_jpegs_parallel_batched;
 #[cfg(test)]
@@ -42,56 +40,25 @@ struct RecItem {
     rec_w: u32,
 }
 
-/// 单个独立的 OCR 推理工作单元（各自持有独立的 Det 与 Rec `Session`）。
+/// 单个独立的 OCR 推理工作单元（共享只读 `Arc<Model>` 权重，持有独立 `ThreadPool`）。
 pub(super) struct OcrWorker {
-    det: Session,
-    rec: Session,
-    det_input_name: String,
-    rec_input_name: String,
-    det_directml: bool,
-    rec_directml: bool,
+    det: Arc<Model>,
+    rec: Arc<Model>,
+    thread_pool: Arc<ThreadPool>,
 }
 
-type LoadedSession = (Session, bool);
-
 impl OcrWorker {
-    fn load(
-        dylib_path: &Path,
-        det_path: &Path,
-        rec_path: &Path,
-        threads: usize,
-    ) -> Result<Self, String> {
-        let env = lime_tts::ensure_ort_env(dylib_path).map_err(|e| e.to_string())?;
-        let ((det, det_directml), (rec, rec_directml)) =
-            std::thread::scope(|s| -> Result<(LoadedSession, LoadedSession), String> {
-                let h_det = s.spawn(|| load_ocr_session_with_ep(env, det_path, threads, "Det"));
-                let h_rec = s.spawn(|| load_ocr_session_with_ep(env, rec_path, threads, "Rec"));
-                let det = h_det
-                    .join()
-                    .map_err(|_| "加载 OCR Det 线程异常".to_string())??;
-                let rec = h_rec
-                    .join()
-                    .map_err(|_| "加载 OCR Rec 线程异常".to_string())??;
-                Ok((det, rec))
-            })?;
-        let det_input_name = det
-            .inputs()
-            .first()
-            .map(|i| i.name().to_string())
-            .unwrap_or_else(|| "x".to_string());
-        let rec_input_name = rec
-            .inputs()
-            .first()
-            .map(|i| i.name().to_string())
-            .unwrap_or_else(|| "x".to_string());
-        Ok(Self {
+    fn from_shared(det: Arc<Model>, rec: Arc<Model>, threads: usize) -> Self {
+        let pool = ThreadPool::with_num_threads(threads.max(1));
+        Self {
             det,
             rec,
-            det_input_name,
-            rec_input_name,
-            det_directml,
-            rec_directml,
-        })
+            thread_pool: Arc::new(pool),
+        }
+    }
+
+    fn run_opts(&self) -> RunOptions {
+        RunOptions::default().with_thread_pool(Some(Arc::clone(&self.thread_pool)))
     }
 
     fn recognize_rgb_batch(
@@ -216,27 +183,21 @@ impl OcrWorker {
                 &mut buf[slot * plane..(slot + 1) * plane],
             );
         }
-        let input = Array4::from_shape_vec((batch_len, 3, det_h as usize, det_w as usize), buf)
+        let input = Value::from_shape([batch_len, 3, det_h as usize, det_w as usize], buf)
             .map_err(|e| format!("构造 Det 批量张量失败: {e}"))?;
-        let tensor = TensorRef::from_array_view(&input)
-            .map_err(|e| format!("包装 Det 批量张量失败: {e}"))?;
-        let outputs = self
+        let output = self
             .det
-            .run(ort::inputs![self.det_input_name.as_str() => tensor])
+            .run_one(input.into(), Some(self.run_opts()))
             .map_err(|e| format!("运行 OCR Det 批量推理失败: {e}"))?;
-        let (_, out_val) = outputs
-            .iter()
-            .next()
-            .ok_or_else(|| "OCR Det 无输出".to_string())?;
-        let (shape, data) = out_val
-            .try_extract_tensor::<f32>()
+        let (shape, data) = output
+            .into_shape_vec::<f32, 4>()
             .map_err(|e| format!("读取 OCR Det 批量输出失败: {e}"))?;
-        if shape.len() < 4 || shape[0] as usize != batch_len {
+        if shape[0] != batch_len {
             return Err(format!("意外的 Det 批量输出维度: {shape:?}"));
         }
-        let channels = shape[1].max(1) as usize;
-        let h = shape[2] as usize;
-        let w = shape[3] as usize;
+        let channels = shape[1].max(1);
+        let h = shape[2];
+        let w = shape[3];
         let stride = channels * h * w;
         if h == 0 || w == 0 || data.len() < batch_len * stride {
             return Err("OCR Det 批量输出尺寸不足".into());
@@ -263,7 +224,7 @@ impl OcrWorker {
         let orig_w = rgb.width();
         let orig_h = rgb.height();
         let (det_w, det_h) = det_target_dims(orig_w, orig_h, max_side_limit);
-        let input = preprocess::build_bgr_nchw(
+        let buf = preprocess::build_bgr_nchw(
             rgb,
             TextBox {
                 x0: 0,
@@ -274,24 +235,17 @@ impl OcrWorker {
             det_w,
             det_h,
         );
-        let tensor = TensorRef::from_array_view(&input)
+        let input = Value::from_shape([1, 3, det_h as usize, det_w as usize], buf)
             .map_err(|e| format!("构造 Det 输入张量失败: {e}"))?;
-        let outputs = self
+        let output = self
             .det
-            .run(ort::inputs![self.det_input_name.as_str() => tensor])
+            .run_one(input.into(), Some(self.run_opts()))
             .map_err(|e| format!("运行 OCR Det 失败: {e}"))?;
-        let (_, out_val) = outputs
-            .iter()
-            .next()
-            .ok_or_else(|| "OCR Det 无输出".to_string())?;
-        let (shape, data) = out_val
-            .try_extract_tensor::<f32>()
+        let (shape, data) = output
+            .into_shape_vec::<f32, 4>()
             .map_err(|e| format!("读取 OCR Det 输出失败: {e}"))?;
-        if shape.len() < 4 {
-            return Err(format!("意外的 Det 输出维度: {shape:?}"));
-        }
-        let h = shape[2] as usize;
-        let w = shape[3] as usize;
+        let h = shape[2];
+        let w = shape[3];
         let raw_boxes = db_postprocess(&data[..h * w], w, h);
         Ok(map_raw_boxes(raw_boxes, orig_w, orig_h, det_w, det_h))
     }
@@ -343,8 +297,7 @@ impl OcrWorker {
         out: &mut [Vec<Vec<String>>],
     ) -> Result<(), String> {
         let max_w = chunk.last().map(|it| it.rec_w).unwrap_or(8) as usize;
-        let batch_w =
-            rec_batch_align_width(max_w, dynamic_bucket, chunk[0].rec_w, self.rec_directml);
+        let batch_w = rec_batch_align_width(max_w, dynamic_bucket, chunk[0].rec_w);
         let rec_h = REC_HEIGHT as usize;
         let slot_len = 3 * rec_h * batch_w;
         let mut buf = vec![0.0f32; chunk.len() * slot_len];
@@ -358,26 +311,20 @@ impl OcrWorker {
                 &mut buf[slot * slot_len..(slot + 1) * slot_len],
             );
         }
-        let input = Array4::from_shape_vec((chunk.len(), 3, rec_h, batch_w), buf)
+        let input = Value::from_shape([chunk.len(), 3, rec_h, batch_w], buf)
             .map_err(|e| format!("构造 Rec 批量张量失败: {e}"))?;
-        let tensor = TensorRef::from_array_view(&input)
-            .map_err(|e| format!("包装 Rec 批量张量失败: {e}"))?;
-        let outputs = self
+        let output = self
             .rec
-            .run(ort::inputs![self.rec_input_name.as_str() => tensor])
+            .run_one(input.into(), Some(self.run_opts()))
             .map_err(|e| format!("运行 OCR Rec 批量推理失败: {e}"))?;
-        let (_, out_val) = outputs
-            .iter()
-            .next()
-            .ok_or_else(|| "OCR Rec 无输出".to_string())?;
-        let (shape, data) = out_val
-            .try_extract_tensor::<f32>()
+        let (shape, data) = output
+            .into_shape_vec::<f32, 3>()
             .map_err(|e| format!("读取 OCR Rec 批量输出失败: {e}"))?;
-        if shape.len() != 3 || shape[0] as usize != chunk.len() {
+        if shape[0] != chunk.len() {
             return Err(format!("意外的 Rec 批量输出维度: {shape:?}"));
         }
-        let steps = shape[1] as usize;
-        let classes = shape[2] as usize;
+        let steps = shape[1];
+        let classes = shape[2];
         let stride = steps * classes;
         for (k, it) in chunk.iter().enumerate() {
             out[it.page_idx][it.row_idx][it.col_idx] =
@@ -397,29 +344,17 @@ impl OcrWorker {
             return Ok(String::new());
         }
         let rec_w = ((REC_HEIGHT as f32 * (bw as f32 / bh as f32)).ceil() as u32).max(8);
-        let input = preprocess::build_bgr_nchw(rgb, b, rec_w, REC_HEIGHT);
-        let tensor = TensorRef::from_array_view(&input)
+        let buf = preprocess::build_bgr_nchw(rgb, b, rec_w, REC_HEIGHT);
+        let input = Value::from_shape([1, 3, REC_HEIGHT as usize, rec_w as usize], buf)
             .map_err(|e| format!("构造 Rec 输入张量失败: {e}"))?;
-        let outputs = self
+        let output = self
             .rec
-            .run(ort::inputs![self.rec_input_name.as_str() => tensor])
+            .run_one(input.into(), Some(self.run_opts()))
             .map_err(|e| format!("运行 OCR Rec 失败: {e}"))?;
-        let (_, out_val) = outputs
-            .iter()
-            .next()
-            .ok_or_else(|| "OCR Rec 无输出".to_string())?;
-        let (shape, data) = out_val
-            .try_extract_tensor::<f32>()
+        let (shape, data) = output
+            .into_shape_vec::<f32, 3>()
             .map_err(|e| format!("读取 OCR Rec 输出失败: {e}"))?;
-        if shape.len() != 3 {
-            return Err(format!("意外的 Rec 输出维度: {shape:?}"));
-        }
-        Ok(ctc_greedy_decode(
-            data,
-            shape[1] as usize,
-            shape[2] as usize,
-            vocab,
-        ))
+        Ok(ctc_greedy_decode(&data, shape[1], shape[2], vocab))
     }
 }
 
@@ -446,16 +381,9 @@ fn collect_rec_items(page_rows: &[Vec<Vec<TextBox>>]) -> Vec<RecItem> {
     items
 }
 
-fn rec_batch_align_width(
-    max_w: usize,
-    dynamic_bucket: bool,
-    first_rec_w: u32,
-    rec_directml: bool,
-) -> usize {
+fn rec_batch_align_width(max_w: usize, dynamic_bucket: bool, first_rec_w: u32) -> usize {
     if dynamic_bucket && first_rec_w < REC_SHORT_WIDTH_THRESHOLD {
         max_w
-    } else if rec_directml {
-        max_w.div_ceil(64).max(1) * 64
     } else {
         max_w.div_ceil(8).max(1) * 8
     }
@@ -479,91 +407,70 @@ fn next_rec_chunk_end(items: &[RecItem], start: usize, max_batch: usize) -> usiz
     end
 }
 
-/// 离线 PP-OCRv4 引擎，支持主 Worker 与按需扩展的多 Worker 页面级并行。
+/// 离线 PP-OCR 引擎（纯 Rust `rten`），支持共享模型权重的多 Worker 页面级并行。
 pub struct OcrEngine {
+    det: Arc<Model>,
+    rec: Arc<Model>,
     pub(super) primary: OcrWorker,
     pub(super) extra_workers: Vec<OcrWorker>,
     pub(super) vocab: Arc<Vec<String>>,
-    pub(super) using_directml: bool,
-    dylib_path: PathBuf,
-    det_path: PathBuf,
-    rec_path: PathBuf,
 }
 
 impl OcrEngine {
-    /// 确保 ORT 动态库与默认 PP-OCRv6 Small 模型就绪（缺失时自动下载），并加载引擎。
+    /// 确保默认 PP-OCRv6 Small 模型就绪（缺失时自动下载），并加载引擎。
     #[allow(dead_code)]
     pub fn load_or_download(on_status: impl FnMut(&str)) -> Result<Self, String> {
         Self::load_or_download_tier(crate::paths::OcrModelTier::V6Small, on_status)
     }
 
-    /// 确保 ORT 动态库与指定档位 OCR 模型就绪（缺失时自动下载），并加载引擎。
+    /// 确保指定档位 OCR 模型就绪（缺失时自动下载），并加载引擎。
     pub fn load_or_download_tier(
         tier: crate::paths::OcrModelTier,
         mut on_status: impl FnMut(&str),
     ) -> Result<Self, String> {
-        if !lime_tts::vc_runtime_available() {
-            return Err(lime_tts::vc_runtime_missing_message());
-        }
-        let dylib = ensure_ort_available(&mut on_status)?;
         let (det_path, rec_path) = ensure_ocr_models_for_tier(tier, &mut on_status)?;
-        Self::load(&dylib, &det_path, &rec_path)
+        Self::load(&det_path, &rec_path)
     }
 
     /// 从已知路径加载引擎（并行初始化 Det 与 Rec 模型）。
-    pub fn load(dylib_path: &Path, det_path: &Path, rec_path: &Path) -> Result<Self, String> {
-        let primary = OcrWorker::load(dylib_path, det_path, rec_path, ocr_intra_threads())?;
-        let using_directml = primary.det_directml || primary.rec_directml;
-        if cfg!(windows) || using_directml {
-            eprintln!(
-                "[ocr] 推理后端: {}",
-                if using_directml {
-                    "DirectML (GPU)"
-                } else {
-                    "CPU"
-                }
-            );
-        }
-        let vocab = Arc::new(load_vocab_from_session(&primary.rec)?);
+    pub fn load(det_path: &Path, rec_path: &Path) -> Result<Self, String> {
+        let (det, rec) = std::thread::scope(|s| -> Result<(Model, Model), String> {
+            let h_det = s.spawn(|| load_rten_model(det_path, "Det"));
+            let h_rec = s.spawn(|| load_rten_model(rec_path, "Rec"));
+            let det = h_det
+                .join()
+                .map_err(|_| "加载 OCR Det 线程异常".to_string())??;
+            let rec = h_rec
+                .join()
+                .map_err(|_| "加载 OCR Rec 线程异常".to_string())??;
+            Ok((det, rec))
+        })?;
+        let vocab = Arc::new(load_vocab_from_model(&rec)?);
+        let det = Arc::new(det);
+        let rec = Arc::new(rec);
+        let primary = OcrWorker::from_shared(
+            Arc::clone(&det),
+            Arc::clone(&rec),
+            ocr_intra_threads(),
+        );
         Ok(Self {
+            det,
+            rec,
             primary,
             extra_workers: Vec::new(),
             vocab,
-            using_directml,
-            dylib_path: dylib_path.to_path_buf(),
-            det_path: det_path.to_path_buf(),
-            rec_path: rec_path.to_path_buf(),
         })
     }
 
-    pub(super) fn ensure_workers(
-        &mut self,
-        target_workers: usize,
-        worker_threads: usize,
-    ) -> Result<(), String> {
+    pub(super) fn ensure_workers(&mut self, target_workers: usize, worker_threads: usize) {
         let target_extra = target_workers.saturating_sub(1);
-        if self.extra_workers.len() >= target_extra {
-            return Ok(());
+        while self.extra_workers.len() < target_extra {
+            self.extra_workers.push(OcrWorker::from_shared(
+                Arc::clone(&self.det),
+                Arc::clone(&self.rec),
+                worker_threads,
+            ));
         }
-        let needed = target_extra - self.extra_workers.len();
-        let dylib = &self.dylib_path;
-        let det = &self.det_path;
-        let rec = &self.rec_path;
-        let new_workers: Vec<OcrWorker> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..needed)
-                .map(|_| s.spawn(|| OcrWorker::load(dylib, det, rec, worker_threads)))
-                .collect();
-            let mut loaded = Vec::with_capacity(needed);
-            for h in handles {
-                let w = h
-                    .join()
-                    .map_err(|_| "加载额外 OCR Worker 线程异常".to_string())??;
-                loaded.push(w);
-            }
-            Ok::<_, String>(loaded)
-        })?;
-        self.extra_workers.extend(new_workers);
-        Ok(())
     }
 
     /// 识别已解码 RGB 图像中的文字并按阅读顺序拼接为多行文本。
