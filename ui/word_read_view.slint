@@ -9,7 +9,9 @@ export component WordReadView inherits Rectangle {
     in property <bool> is-playing: false;
     in property <bool> is-paused: false;
     in property <string> live-status: "";
+    in property <bool> tts-installed: false;
     in property <bool> tts-ready: false;
+    in property <bool> tts-downloading: false;
     in property <bool> tts-vc-missing: false;
     in property <string> tts-voice-label: "";
     in property <bool> has-subtitles: false;
@@ -48,6 +50,7 @@ export component WordReadView inherits Rectangle {
     callback step-fixed-pause(int);
     callback toggle-loop-list();
     callback toggle-sentence-mode();
+    callback export-limeword();
 
     background: Theme.bg-card;
     border-radius: 12px;
@@ -116,6 +119,13 @@ export component WordReadView inherits Rectangle {
                 primary: true;
                 btn-height: 28px;
                 clicked => { root.open-tts-settings(); }
+            }
+            RiButton {
+                icon: Ri.save;
+                text: "导出 .limeword";
+                enabled: root.tts-installed && root.entries.length > 0 && !root.tts-downloading;
+                btn-height: 28px;
+                clicked => { root.export-limeword(); }
             }
             RiButton {
                 icon: root.hide-words ? Ri.eye : Ri.eye-off;

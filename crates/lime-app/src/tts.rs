@@ -139,19 +139,32 @@ impl TtsController {
         words: &[lime_core::Word],
         default_stem: &str,
     ) {
+        let texts: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
+        self.export_limeword_from_texts(ui, &texts, default_stem);
+    }
+
+    /// 从任意英文词条/短语/句子列表提取可朗读单词，预推理并保存为 `.limeword` 离线词库。
+    pub fn export_limeword_from_texts(
+        &self,
+        ui: &MainWindow,
+        texts: &[String],
+        default_stem: &str,
+    ) {
         if !paths::tts_installed() {
             ui.set_status("请先下载本地带读推理引擎后再导出 .limeword".into());
             return;
         }
         let mut set = std::collections::BTreeSet::new();
-        for w in words {
-            if lime_tts::g2p::is_speakable_word(&w.text) {
-                set.insert(lime_tts::g2p::normalize_word(&w.text));
+        for item in texts {
+            for tok in item.split_whitespace() {
+                if lime_tts::g2p::is_speakable_word(tok) {
+                    set.insert(lime_tts::g2p::normalize_word(tok));
+                }
             }
         }
         let unique_words: Vec<String> = set.into_iter().collect();
         if unique_words.is_empty() {
-            ui.set_status("当前字幕中没有可导出的英文单词".into());
+            ui.set_status("当前内容中没有可导出的英文单词".into());
             return;
         }
         let stem = if default_stem.trim().is_empty() {

@@ -121,18 +121,33 @@ export component TtsEngineCard inherits Rectangle {
                 imp-touch := TouchArea { mouse-cursor: pointer; clicked => { root.import-limeword(); } }
             }
 
-            if root.installed && root.has-subtitles && !root.downloading : Rectangle {
+            Rectangle {
+                property <bool> can-export: root.installed && root.has-subtitles && !root.downloading;
                 height: 24px;
                 border-radius: 6px;
-                background: exp-touch.has-hover ? root.voice-hover-bg : #ffffff;
+                opacity: can-export ? 1.0 : 0.45;
+                background: (can-export && exp-touch.has-hover) ? root.voice-hover-bg : #ffffff;
                 border-width: 1px;
                 border-color: root.card-border;
                 HorizontalLayout {
                     padding-left: 8px;
                     padding-right: 8px;
-                    Text { text: "预推理导出当前字幕 .limeword"; font-size: 11px; font-weight: 600; color: root.status-color; vertical-alignment: center; }
+                    Text {
+                        text: root.has-subtitles ? "预推理导出当前字幕 .limeword" : "导出字幕 .limeword (需先转写字幕)";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: root.status-color;
+                        vertical-alignment: center;
+                    }
                 }
-                exp-touch := TouchArea { mouse-cursor: pointer; clicked => { root.export-limeword(); } }
+                exp-touch := TouchArea {
+                    mouse-cursor: can-export ? pointer : default;
+                    clicked => {
+                        if can-export {
+                            root.export-limeword();
+                        }
+                    }
+                }
             }
         }
     }

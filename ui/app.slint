@@ -193,6 +193,7 @@ export component MainWindow inherits Window {
     callback wr-step-fixed-pause(int);
     callback wr-toggle-loop-list();
     callback wr-toggle-sentence-mode();
+    callback wr-export-limeword();
 
     callback switch-main-tab(int);
     callback open-exercise-modal();
@@ -882,7 +883,9 @@ export component MainWindow inherits Window {
                                 is-playing: root.wr-is-playing;
                                 is-paused: root.wr-is-paused;
                                 live-status: root.wr-live-status;
+                                tts-installed: root.tts-installed;
                                 tts-ready: root.tts-ready;
+                                tts-downloading: root.tts-downloading;
                                 tts-vc-missing: root.tts-vc-missing;
                                 tts-voice-label: root.tts-voice-label;
                                 has-subtitles: root.has-subtitles;
@@ -918,6 +921,7 @@ export component MainWindow inherits Window {
                                 step-fixed-pause(d) => { root.wr-step-fixed-pause(d); }
                                 toggle-loop-list => { root.wr-toggle-loop-list(); }
                                 toggle-sentence-mode => { root.wr-toggle-sentence-mode(); }
+                                export-limeword => { root.wr-export-limeword(); }
                             }
 
                             // 下一句预览条
@@ -1084,7 +1088,7 @@ export component MainWindow inherits Window {
             x: root.width - 214px;
             y: 72px;
             width: 210px;
-            height: 238px;
+            height: 276px;
             background: Theme.bg-card;
             border-radius: 12px;
             border-width: 1px;
@@ -1108,6 +1112,18 @@ export component MainWindow inherits Window {
                 RiButton {
                     icon: Ri.save; text: "导出合集课包 (多音频)"; btn-height: 34px;
                     clicked => { root.show-export-menu = false; root.export-multi-pack(); }
+                }
+                RiButton {
+                    icon: Ri.save; text: "导出离线词库 (.limeword)"; btn-height: 34px;
+                    enabled: root.tts-installed && (root.has-subtitles || root.wr-entries.length > 0) && !root.tts-downloading;
+                    clicked => {
+                        root.show-export-menu = false;
+                        if (root.main-tab == 3 && root.wr-entries.length > 0) || !root.has-subtitles {
+                            root.wr-export-limeword();
+                        } else {
+                            root.export-limeword();
+                        }
+                    }
                 }
                 Rectangle { height: 1px; background: Theme.border-light; }
                 RiButton {

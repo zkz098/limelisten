@@ -622,6 +622,33 @@ fn wire_settings_callbacks(ui: &MainWindow, ctrl: &TtsController) {
         ui.set_wr_loop_list(!ui.get_wr_loop_list());
         ctrl_loop.update_read_config(read_config_from_ui(&ui));
     });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_exp = ctrl.clone();
+    ui.on_wr_export_limeword(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        let model = ui.get_wr_entries();
+        let mut texts: Vec<String> = (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .map(|row| row.word.to_string())
+            .collect();
+        if texts.is_empty() {
+            let raw = ui.get_wr_input_text().to_string();
+            let parsed = if ui.get_wr_sentence_mode() {
+                parse_sentence_list(&raw)
+            } else {
+                parse_word_list(&raw)
+            };
+            texts = parsed.into_iter().map(|p| p.word).collect();
+        }
+        let preset_id = ui.get_wr_preset_id().to_string();
+        let stem = if preset_id.trim().is_empty() {
+            "word_list"
+        } else {
+            preset_id.trim()
+        };
+        ctrl_exp.export_limeword_from_texts(&ui, &texts, stem);
+    });
 }
 
 #[cfg(test)]
