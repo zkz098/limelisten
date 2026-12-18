@@ -121,11 +121,7 @@ fn main() -> anyhow::Result<()> {
             cli::cmd_show_limed(f)
         }
         Some("--pack") => {
-            let f = args
-                .get(1)
-                .expect("用法: limelisten --pack <音频> [输出.limepack]");
-            let out = args.get(2).map(|s| s.as_str());
-            pack_io::cmd_export_pack(f, out)?;
+            pack_io::cmd_export_pack_args(&args[1..])?;
             Ok(())
         }
         Some("--show-pack") => {
@@ -190,7 +186,7 @@ fn main() -> anyhow::Result<()> {
                  --transcribe <音频> [句数]  只跑 ASR 链路\n\
                  --limed <音频>              预切分与转译并打包为同名 .limed 缓存\n\
                  --show-limed <limed文件>    查看 .limed 缓存内容\n\
-                 --pack <音频> [输出]        打包单文件便携课程包 (.limepack)\n\
+                 --pack <音频...> [--out 输出] 打包单轨或多轨合集便携课程包 (.limepack)\n\
                  --show-pack <课包>          查看 .limepack 课程包内容\n\
                  --build-limeword <输入> <输出.limeword> [音色]  预推理生成离线带读词库\n\
                  --chapters <音频>           打印本地库两级章节树（核对章节顺序）\n\

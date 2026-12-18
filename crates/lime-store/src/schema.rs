@@ -53,6 +53,8 @@ pub(crate) struct MediaRecord {
     pub sample_rate: i64,
     pub channels: i64,
     pub added_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 //! 音频输入抽象：同时支持裸音频文件与 `.limepack` 课包内的零落盘字节切片直读。
 
-use lime_core::{is_pack_path, Error, LimePack, Result};
+use lime_core::{is_pack_path, split_pack_track_path, Error, LimePack, Result};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -27,21 +27,33 @@ pub enum AudioInput {
 }
 
 impl AudioInput {
-    /// 从文件路径解析音频输入源：若是 `.limepack` 自动定位包内音频切片，否则按裸文件处理。
+    /// 从文件路径解析音频输入源：
+    /// - 支持普通音频文件；
+    /// - 支持 `.limepack`（默认第 1 轨）与 `<pack_path>#<track_id>` 虚拟轨定位符，自动零落盘切片直读。
     pub fn from_path(path: &Path) -> Result<Self> {
-        if !is_pack_path(path) {
+        let (base_path, track_id) = split_pack_track_path(path);
+        if !is_pack_path(&base_path) {
             return Ok(Self::File(path.to_path_buf()));
         }
-        let slice = LimePack::inspect_audio_slice(path)?;
+        Self::from_pack_slice(&base_path, track_id.as_deref())
+    }
+
+    /// 从 `.limepack` 指定轨解析音频输入源。
+    pub fn from_pack_track(pack_path: &Path, track_id: &str) -> Result<Self> {
+        Self::from_pack_slice(pack_path, Some(track_id))
+    }
+
+    fn from_pack_slice(pack_path: &Path, track_id: Option<&str>) -> Result<Self> {
+        let slice = LimePack::inspect_track_audio_slice(pack_path, track_id)?;
         if slice.compressed {
             Ok(Self::CompressedPackEntry {
-                path: path.to_path_buf(),
+                path: pack_path.to_path_buf(),
                 entry_name: slice.entry_name,
                 ext: slice.ext,
             })
         } else {
             Ok(Self::Slice {
-                path: path.to_path_buf(),
+                path: pack_path.to_path_buf(),
                 offset: slice.offset,
                 len: slice.len,
                 ext: slice.ext,
@@ -253,6 +265,69 @@ mod tests {
         }
         assert_eq!(pack_tail, raw_tail);
         assert!(!pack_tail.is_empty() && pack_tail.len() < raw_pcm.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_and_decode_multi_track_limepack_by_virtual_path() {
+        use lime_core::{format_pack_track_path, PackAudioSource, PackTrackInput};
+
+        let dir = std::env::temp_dir().join(format!("lime_pack_multi_audio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wav1 = dir.join("t1.wav");
+        let wav2 = dir.join("t2.wav");
+        make_test_wav(&wav1, 16_000, 0.5);
+        make_test_wav(&wav2, 16_000, 1.0);
+
+        let info1 = crate::probe(&wav1).unwrap();
+        let info2 = crate::probe(&wav2).unwrap();
+        let make_limed = |name: &str, info: crate::AudioInfo, p: &Path| {
+            LimedFile::new(
+                LimedMeta {
+                    audio_filename: name.into(),
+                    duration_ms: info.duration_ms,
+                    sample_rate: info.sample_rate,
+                    channels: info.channels,
+                    file_size: std::fs::metadata(p).unwrap().len(),
+                    created_at: 0,
+                    version: 1,
+                    generator: "test".into(),
+                    asr_fp: String::new(),
+                },
+                vec![],
+                vec![],
+            )
+        };
+        let l1 = make_limed("t1.wav", info1, &wav1);
+        let l2 = make_limed("t2.wav", info2, &wav2);
+
+        let pack_path = dir.join("multi.limepack");
+        let inputs = vec![
+            PackTrackInput {
+                id: Some("01".into()),
+                title: Some("第一套".into()),
+                audio: PackAudioSource::File(&wav1),
+                limed: &l1,
+            },
+            PackTrackInput {
+                id: Some("02".into()),
+                title: Some("第二套".into()),
+                audio: PackAudioSource::File(&wav2),
+                limed: &l2,
+            },
+        ];
+        LimePack::create_multi(&pack_path, Some("多轨测试"), &inputs, None).unwrap();
+
+        let ref1 = format_pack_track_path(&pack_path, "01");
+        let ref2 = format_pack_track_path(&pack_path, "02");
+
+        assert_eq!(crate::probe(&ref1).unwrap(), info1);
+        assert_eq!(crate::probe(&ref2).unwrap(), info2);
+        assert_eq!(decode_all(&ref1), decode_all(&wav1));
+        assert_eq!(decode_all(&ref2), decode_all(&wav2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

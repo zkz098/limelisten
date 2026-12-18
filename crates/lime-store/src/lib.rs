@@ -122,6 +122,31 @@ impl Store {
         Ok(())
     }
 
+    /// 设置或清除媒体的自定义展示标题（如多轨 `.limepack` 内的曲目名）。
+    pub fn set_media_title(&self, media_id: i64, title: Option<&str>) -> Result<()> {
+        let tx = self.db.begin_write().map_err(store_err)?;
+        {
+            let mut media_table = tx.open_table(MEDIA_TABLE).map_err(store_err)?;
+            let existing = media_table
+                .get(media_id)
+                .map_err(store_err)?
+                .map(|g| decode_json::<MediaRecord>(g.value()))
+                .transpose()?;
+            if let Some(mut rec) = existing {
+                rec.title = title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let bytes = encode_json(&rec)?;
+                media_table
+                    .insert(media_id, bytes.as_slice())
+                    .map_err(store_err)?;
+            }
+        }
+        tx.commit().map_err(store_err)?;
+        Ok(())
+    }
+
     pub fn get_media_by_path(&self, path: &str) -> Result<Option<Media>> {
         let tx = self.db.begin_read().map_err(store_err)?;
         let idx = tx.open_table(MEDIA_PATH_INDEX).map_err(store_err)?;
@@ -183,10 +208,12 @@ impl Store {
                 None => false,
             };
             let plays = plays_by_media.get(&rec.id).copied().unwrap_or(0).max(0) as u32;
-            let filename = Path::new(&rec.path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| rec.path.clone());
+            let filename = rec.title.clone().unwrap_or_else(|| {
+                Path::new(&rec.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rec.path.clone())
+            });
             items.push(MediaItem {
                 id: rec.id,
                 path: rec.path,
@@ -530,9 +557,10 @@ fn find_relocated_media(
         let Ok(rec) = decode_json::<MediaRecord>(v.value()) else {
             continue;
         };
+        let (old_base, _) = lime_core::split_pack_track_path(Path::new(&rec.path));
         if rec.size == size
             && Path::new(&rec.path).file_name() == Some(new_name)
-            && !Path::new(&rec.path).exists()
+            && !old_base.exists()
         {
             return Ok(Some((rec.id, rec.path, rec.added_at)));
         }
@@ -549,23 +577,29 @@ fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Re
         .map_err(store_err)?
         .map(|g| g.value());
 
-    let (id, added_at) = if let Some(id) = existing_id {
-        let old_added = media_table
+    let (id, added_at, old_title) = if let Some(id) = existing_id {
+        let old_rec = media_table
             .get(id)
             .map_err(store_err)?
             .map(|g| decode_json::<MediaRecord>(g.value()))
-            .transpose()?
-            .map(|r| r.added_at)
-            .unwrap_or(now);
-        (id, old_added)
+            .transpose()?;
+        let old_added = old_rec.as_ref().map(|r| r.added_at).unwrap_or(now);
+        let old_title = old_rec.and_then(|r| r.title);
+        (id, old_added, old_title)
     } else if let Some((old_id, old_path, old_added)) =
         find_relocated_media(&media_table, &item.path, item.size)?
     {
+        let old_title = media_table
+            .get(old_id)
+            .map_err(store_err)?
+            .map(|g| decode_json::<MediaRecord>(g.value()))
+            .transpose()?
+            .and_then(|r| r.title);
         let _ = idx_table.remove(old_path.as_str());
         idx_table
             .insert(item.path.as_str(), old_id)
             .map_err(store_err)?;
-        (old_id, old_added)
+        (old_id, old_added, old_title)
     } else {
         let mut meta = tx.open_table(META_TABLE).map_err(store_err)?;
         let next_id = meta
@@ -578,7 +612,7 @@ fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Re
         idx_table
             .insert(item.path.as_str(), next_id as i64)
             .map_err(store_err)?;
-        (next_id as i64, now)
+        (next_id as i64, now, None)
     };
 
     let rec = MediaRecord {
@@ -590,6 +624,7 @@ fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Re
         sample_rate: item.sample_rate,
         channels: item.channels,
         added_at,
+        title: old_title,
     };
     let bytes = encode_json(&rec)?;
     media_table

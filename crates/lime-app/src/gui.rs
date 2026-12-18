@@ -87,6 +87,7 @@ enum Msg {
 /// 文件夹扫描结果（后台线程产出；入库由 UI 线程单事务完成）。
 struct ScannedAudio {
     path: PathBuf,
+    title: Option<String>,
     size: i64,
     mtime: i64,
     duration_ms: i64,
@@ -852,7 +853,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         let state = state.clone();
         ui.on_save_limed(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                handle_save_project(&ui, &state.borrow());
+                handle_save_project(&ui, &mut state.borrow_mut());
             }
         });
     }
@@ -864,6 +865,17 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         ui.on_export_pack(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 handle_export_pack(&ui, &state.borrow());
+            }
+        });
+    }
+
+    // ---------------- 导出多音频合集课包 (.limepack) ----------------
+    {
+        let ui_weak = ui.as_weak();
+        let store = store.clone();
+        ui.on_export_multi_pack(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::pack_io::export_multi_pack_ui(&ui, &store.borrow());
             }
         });
     }
@@ -1927,6 +1939,18 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                                     .collect();
                                 match store.borrow().upsert_media_batch(&items) {
                                     Ok(()) => {
+                                        {
+                                            let st_ref = store.borrow();
+                                            for f in &files {
+                                                if let Some(title) = f.title.as_deref() {
+                                                    if let Ok(Some(m)) = st_ref
+                                                        .get_media_by_path(&f.path.to_string_lossy())
+                                                    {
+                                                        let _ = st_ref.set_media_title(m.id, Some(title));
+                                                    }
+                                                }
+                                            }
+                                        }
                                         refresh_media_list(
                                             &ui,
                                             &store.borrow(),
@@ -2170,6 +2194,51 @@ fn load_or_analyze_media(
         path
     };
 
+    // 多轨合集 .limepack：直接打开课包文件时，自动展开全部轨注册进媒体库并载入第 1 轨
+    let mut expanded_pack_tracks = 0usize;
+    let path = if lime_core::is_pack_path(&path) {
+        if let Ok(manifest) = lime_core::LimePack::inspect_manifest(&path) {
+            let tracks = manifest.resolved_tracks();
+            if tracks.len() > 1 {
+                expanded_pack_tracks = tracks.len();
+                let pack_size = std::fs::metadata(&path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+                let pack_mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                {
+                    let st_ref = store.borrow();
+                    for tr in &tracks {
+                        let vpath = lime_core::format_pack_track_path(&path, &tr.id);
+                        if let Ok(mid) = st_ref.upsert_media(
+                            &vpath.to_string_lossy(),
+                            pack_size,
+                            pack_mtime,
+                            tr.duration_ms as i64,
+                            tr.sample_rate as i64,
+                            tr.channels as i64,
+                        ) {
+                            let label = format!("{} · {}", manifest.title, tr.title);
+                            let _ = st_ref.set_media_title(mid, Some(&label));
+                        }
+                    }
+                }
+                ui.set_sidebar_tab(1);
+                lime_core::format_pack_track_path(&path, &tracks[0].id)
+            } else {
+                path
+            }
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+
     // 切歌前把上一首的进度落盘，并取消旧音频仍在运行的转写任务
     flush_and_cancel_current_track(ui, &state.borrow(), &store.borrow());
 
@@ -2183,10 +2252,11 @@ fn load_or_analyze_media(
     };
     ui.set_duration(info.duration_ms as f32);
 
-    let size = std::fs::metadata(&path)
+    let (real_path, _) = lime_core::split_pack_track_path(&path);
+    let size = std::fs::metadata(&real_path)
         .map(|m| m.len() as i64)
         .unwrap_or(0);
-    let mtime = std::fs::metadata(&path)
+    let mtime = std::fs::metadata(&real_path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -2415,6 +2485,12 @@ fn load_or_analyze_media(
     }
 
     refresh_media_list(ui, &store.borrow(), &mut state.borrow_mut());
+    if expanded_pack_tracks > 1 {
+        ui.set_status(
+            format!("已载入合集课包：共 {expanded_pack_tracks} 组音频与试题（可在媒体库切换）")
+                .into(),
+        );
+    }
 
     if !cache_hit {
         {
@@ -2454,7 +2530,16 @@ fn subtitle_cache_stale(cached_fp: Option<&str>, full: bool) -> bool {
     }
 }
 
-fn handle_save_project(ui: &MainWindow, st: &GuiState) {
+fn handle_save_project(ui: &MainWindow, st: &mut GuiState) {
+    // Windows 上原地覆盖 .limepack 前需先释放正在读取该文件的播放引擎句柄
+    if st
+        .path
+        .as_deref()
+        .is_some_and(lime_core::is_pack_or_track_path)
+    {
+        st.engine = None;
+        ui.set_playing(false);
+    }
     let info = st.core.as_ref().map(|c| c.info);
     let chapters = st
         .core
@@ -2515,9 +2600,29 @@ fn scan_audio_folder(dir: &Path) -> Vec<ScannedAudio> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            if ext == "limepack" {
+                if let Ok(manifest) = lime_core::LimePack::inspect_manifest(&p) {
+                    let tracks = manifest.resolved_tracks();
+                    if tracks.len() > 1 {
+                        for tr in tracks {
+                            found.push(ScannedAudio {
+                                path: lime_core::format_pack_track_path(&p, &tr.id),
+                                title: Some(format!("{} · {}", manifest.title, tr.title)),
+                                size,
+                                mtime,
+                                duration_ms: tr.duration_ms as i64,
+                                sample_rate: tr.sample_rate as i64,
+                                channels: tr.channels as i64,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
             let info = lime_audio::probe(&p).ok();
             found.push(ScannedAudio {
                 path: p,
+                title: None,
                 size,
                 mtime,
                 duration_ms: info.map(|i| i.duration_ms as i64).unwrap_or(0),
@@ -3570,6 +3675,19 @@ fn handle_analyze_done(
 }
 
 pub fn file_label(p: &Path) -> String {
+    let (base, track_id) = lime_core::split_pack_track_path(p);
+    if let Some(tid) = track_id {
+        if let Ok(manifest) = lime_core::LimePack::inspect_manifest(&base) {
+            if let Ok(track) = manifest.find_track(Some(&tid)) {
+                return format!("{} · {}", manifest.title, track.title);
+            }
+        }
+        let stem = base
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return format!("{stem} · #{tid}");
+    }
     p.file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default()

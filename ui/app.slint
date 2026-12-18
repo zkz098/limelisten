@@ -155,6 +155,7 @@ export component MainWindow inherits Window {
     callback transcribe();
     callback save-limed();
     callback export-pack();
+    callback export-multi-pack();
     callback play-pause();
     callback prev-chapter();
     callback next-chapter();
@@ -1083,7 +1084,7 @@ export component MainWindow inherits Window {
             x: root.width - 214px;
             y: 72px;
             width: 210px;
-            height: 200px;
+            height: 238px;
             background: Theme.bg-card;
             border-radius: 12px;
             border-width: 1px;
@@ -1103,6 +1104,10 @@ export component MainWindow inherits Window {
                     icon: Ri.save; text: "导出便携课包 (.limepack)"; btn-height: 34px;
                     enabled: root.has-chapters || root.has-subtitles || root.has-exercises;
                     clicked => { root.show-export-menu = false; root.export-pack(); }
+                }
+                RiButton {
+                    icon: Ri.save; text: "导出合集课包 (多音频)"; btn-height: 34px;
+                    clicked => { root.show-export-menu = false; root.export-multi-pack(); }
                 }
                 Rectangle { height: 1px; background: Theme.border-light; }
                 RiButton {

@@ -709,14 +709,15 @@ fn prune_cache_dir(dir: &Path, limit: u64) -> std::io::Result<u64> {
     Ok(removed)
 }
 
-/// 用文件路径 + 修改时间生成稳定的缓存 key
+/// 用文件路径（含多轨课包 `#track_id`）+ 底层文件大小与修改时间生成稳定的缓存 key
 #[allow(dead_code)]
 pub fn cache_key(path: &Path) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
     path.to_string_lossy().hash(&mut h);
-    if let Ok(md) = std::fs::metadata(path) {
+    let (real_path, _) = lime_core::split_pack_track_path(path);
+    if let Ok(md) = std::fs::metadata(&real_path) {
         md.len().hash(&mut h);
         if let Ok(t) = md.modified() {
             if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {

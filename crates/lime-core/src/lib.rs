@@ -35,7 +35,10 @@ pub use exercise::{ExerciseQuestion, MaterialExercise};
 pub use exercise_mode::ExerciseMode;
 pub use exercise_parser::ExerciseParser;
 pub use limed::{find_accompanying_audio, find_matching_limed, LimedFile, LimedMeta};
-pub use pack::{is_pack_path, LimePack, PackAudioSlice, PackInspection, PackManifest};
+pub use pack::{
+    format_pack_track_path, is_pack_or_track_path, is_pack_path, split_pack_track_path, LimePack,
+    PackAudioSlice, PackAudioSource, PackInspection, PackManifest, PackTrackInput, PackTrackMeta,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Media {
