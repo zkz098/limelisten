@@ -77,6 +77,7 @@ enum Msg {
     },
     FolderScanned(Vec<ScannedAudio>),
     PdfEvent(crate::pdf_import::PdfUiEvent),
+    BatchPack(crate::batch_pack::BatchPackEvent),
     ExerciseImportPrepared {
         req_id: u64,
         media_id: Option<i64>,
@@ -141,6 +142,7 @@ struct GuiState {
     pdf_bg_cancel: Option<Arc<AtomicBool>>,
     ocr_req_gen: u64,
     transcribe_cancel: Option<Arc<AtomicBool>>,
+    batch_pack: crate::batch_pack::BatchPackState,
 }
 
 impl Default for GuiState {
@@ -179,6 +181,7 @@ impl Default for GuiState {
             pdf_bg_cancel: None,
             ocr_req_gen: 0,
             transcribe_cancel: None,
+            batch_pack: crate::batch_pack::BatchPackState::default(),
         }
     }
 }
@@ -876,6 +879,242 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         ui.on_export_multi_pack(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 crate::pack_io::export_multi_pack_ui(&ui, &store.borrow());
+            }
+        });
+    }
+
+    // ---------------- 批量配对导出向导 (PDF + 音频文件夹 → 多轨 .limepack) ----------------
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_batch_pack_modal(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::open_modal(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_close(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::close_modal(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let store = store.clone();
+        let tx = tx.clone();
+        ui.on_bp_pick_folder(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let emit = crate::batch_pack::make_emitter(&tx, Msg::BatchPack);
+                crate::batch_pack::pick_folder(
+                    &ui,
+                    &mut state.borrow_mut().batch_pack,
+                    &store.borrow(),
+                    emit,
+                );
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let store = store.clone();
+        let tx = tx.clone();
+        ui.on_bp_toggle_subdirs(move |include| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let emit = crate::batch_pack::make_emitter(&tx, Msg::BatchPack);
+                crate::batch_pack::toggle_subdirs(
+                    &ui,
+                    &mut state.borrow_mut().batch_pack,
+                    &store.borrow(),
+                    include,
+                    emit,
+                );
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let tx = tx.clone();
+        ui.on_bp_pick_pdf(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let emit = crate::batch_pack::make_emitter(&tx, Msg::BatchPack);
+                crate::batch_pack::pick_pdf(&ui, &mut state.borrow_mut().batch_pack, emit);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_go_to_pairing(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::go_to_pairing(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_back_to_setup(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::back_to_setup(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_toggle_only_anomalies(move |only| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::toggle_only_anomalies(
+                    &ui,
+                    &mut state.borrow_mut().batch_pack,
+                    only,
+                );
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_auto_pair(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::run_auto_pair(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_sequential_pair(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::run_sequential_pair(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_toggle_row_enabled(move |idx| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::toggle_row_enabled(&ui, &mut state.borrow_mut().batch_pack, idx);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_move_row(move |idx, delta| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::move_row(&ui, &mut state.borrow_mut().batch_pack, idx, delta);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_open_paper_picker(move |idx| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::open_paper_picker(&ui, &mut state.borrow_mut().batch_pack, idx);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_close_paper_picker(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::close_paper_picker(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_select_paper(move |ri, pi| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::select_paper(&ui, &mut state.borrow_mut().batch_pack, ri, pi);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_rename_row(move |ri, title| {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::rename_row(
+                    &ui,
+                    &mut state.borrow_mut().batch_pack,
+                    ri,
+                    title.to_string(),
+                );
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let tx = tx.clone();
+        ui.on_bp_preview_paper(move |ri| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let emit = crate::batch_pack::make_emitter(&tx, Msg::BatchPack);
+                crate::batch_pack::preview_paper(&ui, &mut state.borrow_mut().batch_pack, ri, emit);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_bp_close_preview(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::close_preview(&ui);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let store = store.clone();
+        let tx = tx.clone();
+        ui.on_bp_start_export(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let emit = crate::batch_pack::make_emitter(&tx, Msg::BatchPack);
+                crate::batch_pack::start_export(
+                    &ui,
+                    &mut state.borrow_mut().batch_pack,
+                    &store.borrow(),
+                    emit,
+                );
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_bp_cancel_export(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::batch_pack::cancel_export(&ui, &mut state.borrow_mut().batch_pack);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let store = store.clone();
+        let tx = tx.clone();
+        let last_sentence = Rc::clone(&last_sentence);
+        ui.on_bp_open_exported_pack(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let path = {
+                let mut st = state.borrow_mut();
+                crate::batch_pack::take_exported_pack_path(&ui, &mut st.batch_pack)
+            };
+            if let Some(pack_path) = path {
+                load_or_analyze_media(pack_path, &ui, &state, &store, &tx, &last_sentence);
             }
         });
     }
@@ -1978,6 +2217,20 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                             }
                         }
                         Msg::PdfEvent(ev) => handle_pdf_event(&ui, &state, ev),
+                        Msg::BatchPack(ev) => {
+                            let store_updated = {
+                                let mut st = state.borrow_mut();
+                                crate::batch_pack::handle_event(
+                                    &ui,
+                                    &mut st.batch_pack,
+                                    &store.borrow(),
+                                    ev,
+                                )
+                            };
+                            if store_updated {
+                                refresh_media_list(&ui, &store.borrow(), &mut state.borrow_mut());
+                            }
+                        }
                         Msg::ExerciseImportPrepared {
                             req_id,
                             media_id,

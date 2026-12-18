@@ -182,3 +182,23 @@ export struct ExerciseQuestionRow {
     explanation: string,
     is-current: bool,
 }
+
+export struct BatchPairRow {
+    row-index: int,
+    enabled: bool,
+    title: string,
+    filename: string,
+    duration-str: string,
+    cache-badge: string,
+    paper-idx: int,
+    paper-title: string,
+    confidence: int,
+    confidence-label: string,
+}
+
+export struct BatchPaperOption {
+    paper-idx: int,
+    title: string,
+    used-count: int,
+    selected: bool,
+}

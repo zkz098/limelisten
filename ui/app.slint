@@ -2,17 +2,20 @@ import { Slider, ListView } from "std-widgets.slint";
 import "./assets/remixicon.ttf";
 import {
     Theme, Ri, MediaRow, ChapterRow, WordCell, WordListEntry,
-    WhisperBuildRow, ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow
+    WhisperBuildRow, ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow,
+    BatchPairRow, BatchPaperOption
 } from "theme.slint";
 import { RiButton, RiIcon, NavItem, AudioVisualizer, SubtitleStage } from "components.slint";
 import { ExerciseView } from "exercise_view.slint";
 import { SettingsPage } from "settings_view.slint";
 import { WordReadView } from "word_read_view.slint";
 import { AboutModal, ExerciseModal } from "modals.slint";
+import { BatchPackModal } from "batch_pack_modal.slint";
 
 export {
     MediaRow, ChapterRow, WordCell, WordListEntry, WhisperBuildRow,
-    ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow
+    ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow,
+    BatchPairRow, BatchPaperOption
 }
 
 export component MainWindow inherits Window {
@@ -146,6 +149,49 @@ export component MainWindow inherits Window {
     in-out property <string> edit-q-explanation: "";
     in-out property <string> edit-q-error: "";
 
+    // ---- 批量配对导出合集课包向导 ----
+    in-out property <bool> show-batch-pack-modal: false;
+    in-out property <int> bp-step: 0;
+    in-out property <string> bp-folder-path: "";
+    in-out property <string> bp-folder-summary: "尚未选择音频文件夹";
+    in-out property <bool> bp-folder-scanning: false;
+    in-out property <int> bp-audio-count: 0;
+    in-out property <bool> bp-include-subdirs: false;
+    in-out property <string> bp-pdf-path: "";
+    in-out property <string> bp-pdf-summary: "尚未选择试题 PDF";
+    in-out property <bool> bp-pdf-scanning: false;
+    in-out property <float> bp-pdf-progress: 0.0;
+    in-out property <bool> bp-pdf-ready: false;
+    in-out property <int> bp-paper-count: 0;
+    in-out property <string> bp-pack-title: "";
+    in-out property <int> bp-exercise-mode: 0;
+    in-out property <bool> bp-auto-analyze: true;
+    in-out property <bool> bp-auto-transcribe: false;
+    in-out property <bool> bp-write-back-store: true;
+    in-out property <string> bp-error-msg: "";
+    in-out property <[BatchPairRow]> bp-rows: [];
+    in-out property <int> bp-matched-count: 0;
+    in-out property <int> bp-review-count: 0;
+    in-out property <int> bp-conflict-count: 0;
+    in-out property <int> bp-unmatched-count: 0;
+    in-out property <int> bp-enabled-count: 0;
+    in-out property <int> bp-enabled-with-paper-count: 0;
+    in-out property <bool> bp-only-anomalies: false;
+    in-out property <int> bp-picker-row-index: -1;
+    in-out property <string> bp-picker-audio-title: "";
+    in-out property <[BatchPaperOption]> bp-picker-options: [];
+    in-out property <bool> bp-show-preview: false;
+    in-out property <string> bp-preview-title: "";
+    in-out property <string> bp-preview-text: "";
+    in-out property <bool> bp-preview-loading: false;
+    in-out property <bool> bp-exporting: false;
+    in-out property <float> bp-export-progress: 0.0;
+    in-out property <string> bp-export-stage: "";
+    in-out property <string> bp-export-status: "";
+    in-out property <bool> bp-export-success: false;
+    in-out property <string> bp-export-summary: "";
+    in-out property <string> bp-export-warnings: "";
+
     // ---- 回调命令 ----
     callback open-file();
     callback open-folder();
@@ -156,6 +202,27 @@ export component MainWindow inherits Window {
     callback save-limed();
     callback export-pack();
     callback export-multi-pack();
+    callback open-batch-pack-modal();
+    callback bp-close();
+    callback bp-pick-folder();
+    callback bp-toggle-subdirs(bool);
+    callback bp-pick-pdf();
+    callback bp-go-to-pairing();
+    callback bp-back-to-setup();
+    callback bp-toggle-only-anomalies(bool);
+    callback bp-auto-pair();
+    callback bp-sequential-pair();
+    callback bp-toggle-row-enabled(int);
+    callback bp-move-row(int, int);
+    callback bp-open-paper-picker(int);
+    callback bp-close-paper-picker();
+    callback bp-select-paper(int, int);
+    callback bp-rename-row(int, string);
+    callback bp-preview-paper(int);
+    callback bp-close-preview();
+    callback bp-start-export();
+    callback bp-cancel-export();
+    callback bp-open-exported-pack();
     callback play-pause();
     callback prev-chapter();
     callback next-chapter();
@@ -1085,10 +1152,10 @@ export component MainWindow inherits Window {
         TouchArea { clicked => { root.show-export-menu = false; } }
 
         Rectangle {
-            x: root.width - 214px;
+            x: root.width - 234px;
             y: 72px;
-            width: 210px;
-            height: 276px;
+            width: 230px;
+            height: 314px;
             background: Theme.bg-card;
             border-radius: 12px;
             border-width: 1px;
@@ -1112,6 +1179,10 @@ export component MainWindow inherits Window {
                 RiButton {
                     icon: Ri.save; text: "导出合集课包 (多音频)"; btn-height: 34px;
                     clicked => { root.show-export-menu = false; root.export-multi-pack(); }
+                }
+                RiButton {
+                    icon: Ri.merge; text: "批量配对导出 (PDF+文件夹)"; btn-height: 34px;
+                    clicked => { root.show-export-menu = false; root.open-batch-pack-modal(); }
                 }
                 RiButton {
                     icon: Ri.save; text: "导出离线词库 (.limeword)"; btn-height: 34px;
@@ -1192,5 +1263,70 @@ export component MainWindow inherits Window {
         pick-file => { root.pick-exercise-file(); }
         select-ocr-paper(idx) => { root.select-ocr-paper(idx); }
         save-question(cont) => { root.save-exercise-question(cont); }
+    }
+
+    BatchPackModal {
+        show: root.show-batch-pack-modal;
+        step <=> root.bp-step;
+        folder-path: root.bp-folder-path;
+        folder-summary: root.bp-folder-summary;
+        folder-scanning: root.bp-folder-scanning;
+        audio-count: root.bp-audio-count;
+        include-subdirs <=> root.bp-include-subdirs;
+        pdf-path: root.bp-pdf-path;
+        pdf-summary: root.bp-pdf-summary;
+        pdf-scanning: root.bp-pdf-scanning;
+        pdf-progress: root.bp-pdf-progress;
+        pdf-ready: root.bp-pdf-ready;
+        paper-count: root.bp-paper-count;
+        pack-title <=> root.bp-pack-title;
+        exercise-mode <=> root.bp-exercise-mode;
+        auto-analyze <=> root.bp-auto-analyze;
+        auto-transcribe <=> root.bp-auto-transcribe;
+        write-back-store <=> root.bp-write-back-store;
+        error-msg: root.bp-error-msg;
+        rows: root.bp-rows;
+        matched-count: root.bp-matched-count;
+        review-count: root.bp-review-count;
+        conflict-count: root.bp-conflict-count;
+        unmatched-count: root.bp-unmatched-count;
+        enabled-count: root.bp-enabled-count;
+        enabled-with-paper-count: root.bp-enabled-with-paper-count;
+        only-anomalies <=> root.bp-only-anomalies;
+        picker-row-index: root.bp-picker-row-index;
+        picker-audio-title: root.bp-picker-audio-title;
+        picker-options: root.bp-picker-options;
+        show-preview: root.bp-show-preview;
+        preview-title: root.bp-preview-title;
+        preview-text: root.bp-preview-text;
+        preview-loading: root.bp-preview-loading;
+        exporting: root.bp-exporting;
+        export-progress: root.bp-export-progress;
+        export-stage: root.bp-export-stage;
+        export-status: root.bp-export-status;
+        export-success: root.bp-export-success;
+        export-summary: root.bp-export-summary;
+        export-warnings: root.bp-export-warnings;
+
+        close => { root.bp-close(); }
+        pick-folder => { root.bp-pick-folder(); }
+        toggle-subdirs(v) => { root.bp-toggle-subdirs(v); }
+        pick-pdf => { root.bp-pick-pdf(); }
+        go-to-pairing => { root.bp-go-to-pairing(); }
+        back-to-setup => { root.bp-back-to-setup(); }
+        toggle-only-anomalies(v) => { root.bp-toggle-only-anomalies(v); }
+        auto-pair => { root.bp-auto-pair(); }
+        sequential-pair => { root.bp-sequential-pair(); }
+        toggle-row-enabled(i) => { root.bp-toggle-row-enabled(i); }
+        move-row(i, d) => { root.bp-move-row(i, d); }
+        open-paper-picker(i) => { root.bp-open-paper-picker(i); }
+        close-paper-picker => { root.bp-close-paper-picker(); }
+        select-paper(ri, pi) => { root.bp-select-paper(ri, pi); }
+        rename-row(ri, t) => { root.bp-rename-row(ri, t); }
+        preview-paper(ri) => { root.bp-preview-paper(ri); }
+        close-preview => { root.bp-close-preview(); }
+        start-export => { root.bp-start-export(); }
+        cancel-export => { root.bp-cancel-export(); }
+        open-exported-pack => { root.bp-open-exported-pack(); }
     }
 }

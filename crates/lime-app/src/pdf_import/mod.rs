@@ -406,6 +406,100 @@ pub fn load_catalog_paper(
     Ok(text)
 }
 
+/// 扫描整本 PDF 的试卷目录（供批量配对向导使用，不提前识别单套正文；命中磁盘缓存时秒返）。
+/// 返回 `(试卷目录, 总页数)`；若 PDF 只有单套试卷或未检测到多套标题，会返回单条覆盖全本的目录项。
+pub fn scan_pdf_catalog_for_batch(
+    path: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(f32, &str),
+) -> Result<(Vec<PdfPaperEntry>, usize), String> {
+    on_progress(0.02, "正在提取 PDF 扫描页…");
+    let (fp, bytes, spans) = load_or_cache_pdf(path)?;
+    let total_pages = spans.len();
+    if total_pages == 0 {
+        return Err("未在 PDF 中检测到扫描页面图像（文字版 PDF 请先转为扫描版或 .docx）".into());
+    }
+    let (catalog_tier, _) = resolve_ocr_tiers();
+
+    let mut status_msg = String::new();
+    if let Some(cached) = read_cached_catalog(&fp, catalog_tier, total_pages, &mut |m| {
+        status_msg = m.to_string();
+    }) {
+        on_progress(
+            1.0,
+            &format!(
+                "已命中缓存：共 {} 套试卷（{} 页）",
+                cached.len(),
+                total_pages
+            ),
+        );
+        return Ok((cached, total_pages));
+    }
+
+    let mut all_hits: Vec<Vec<PageHeaderHit>> = Vec::with_capacity(total_pages);
+    while all_hits.len() < total_pages {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消扫描".into());
+        }
+        let wave_start = all_hits.len();
+        let wave_end = (wave_start + CATALOG_WAVE_PAGES).min(total_pages);
+        let jpegs: Vec<&[u8]> = spans[wave_start..wave_end]
+            .iter()
+            .map(|s| &bytes[s.range.clone()])
+            .collect();
+        let mut status_cb = |msg: &str| {
+            let ratio = (wave_start as f32 / total_pages as f32).clamp(0.02, 0.98);
+            on_progress(ratio, msg);
+        };
+        let wave_hits = with_ocr_engine_tier(catalog_tier, &mut status_cb, |engine, on_status| {
+            engine.scan_headers_pipelined(&jpegs, |pos, _| {
+                let done = (wave_start + pos + 1).min(total_pages);
+                on_status(&format!("正在扫描 PDF 目录（{done}/{total_pages} 页）…"));
+            })
+        })?;
+        all_hits.extend(wave_hits);
+        let ratio = (all_hits.len() as f32 / total_pages as f32).clamp(0.05, 0.98);
+        on_progress(
+            ratio,
+            &format!("正在扫描 PDF 目录（{}/{total_pages} 页）…", all_hits.len()),
+        );
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消扫描".into());
+    }
+
+    let mut entries = build_pdf_catalog(&all_hits);
+    if entries.is_empty() {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("整本试题")
+            .to_string();
+        let page_tag = if total_pages == 1 {
+            "P1".to_string()
+        } else {
+            format!("P1-{total_pages}")
+        };
+        entries.push(PdfPaperEntry {
+            title: format!("{stem} ({page_tag})"),
+            match_key: stem,
+            paper_marker: String::new(),
+            start_page: 0,
+            end_page: total_pages - 1,
+        });
+    } else {
+        write_cached_catalog(&fp, catalog_tier, total_pages, &entries);
+    }
+
+    on_progress(
+        1.0,
+        &format!("扫描完成：共发现 {} 套试卷（{} 页）", entries.len(), total_pages),
+    );
+    Ok((entries, total_pages))
+}
+
 fn extract_single_paper_text(page_texts: &[String], entry: &PdfPaperEntry) -> String {
     let joined = page_texts
         .iter()

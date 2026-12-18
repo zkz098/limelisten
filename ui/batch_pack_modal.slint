@@ -1,0 +1,1050 @@
+import { ScrollView, LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme, Ri, BatchPairRow, BatchPaperOption } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+
+export component BatchPackModal inherits Rectangle {
+    in property <bool> show: false;
+    in-out property <int> step: 0; // 0 = 选择素材, 1 = 核对配对, 2 = 批量导出
+
+    // ---- 步骤 1：素材与选项 ----
+    in property <string> folder-path: "";
+    in property <string> folder-summary: "尚未选择音频文件夹";
+    in property <bool> folder-scanning: false;
+    in property <int> audio-count: 0;
+    in-out property <bool> include-subdirs: false;
+
+    in property <string> pdf-path: "";
+    in property <string> pdf-summary: "尚未选择试题 PDF";
+    in property <bool> pdf-scanning: false;
+    in property <float> pdf-progress: 0.0;
+    in property <bool> pdf-ready: false;
+    in property <int> paper-count: 0;
+
+    in-out property <string> pack-title: "";
+    in-out property <int> exercise-mode: 0; // 0=自动, 1=天津高考, 2=全国高考, 3=四六级
+    in-out property <bool> auto-analyze: true;
+    in-out property <bool> auto-transcribe: false;
+    in-out property <bool> write-back-store: true;
+    in property <string> error-msg: "";
+
+    // ---- 步骤 2：配对列表与统计 ----
+    in property <[BatchPairRow]> rows: [];
+    in property <int> matched-count: 0;
+    in property <int> review-count: 0;
+    in property <int> conflict-count: 0;
+    in property <int> unmatched-count: 0;
+    in property <int> enabled-count: 0;
+    in property <int> enabled-with-paper-count: 0;
+    in-out property <bool> only-anomalies: false;
+
+    // 共享试卷选择器浮层
+    in property <int> picker-row-index: -1;
+    in property <string> picker-audio-title: "";
+    in property <[BatchPaperOption]> picker-options: [];
+
+    // 共享轨重命名浮层
+    in-out property <int> rename-row-index: -1;
+    in-out property <string> rename-text: "";
+
+    // 共享试卷预览浮层
+    in property <bool> show-preview: false;
+    in property <string> preview-title: "";
+    in property <string> preview-text: "";
+    in property <bool> preview-loading: false;
+
+    // ---- 步骤 3：导出进度与结果 ----
+    in property <bool> exporting: false;
+    in property <float> export-progress: 0.0;
+    in property <string> export-stage: "";
+    in property <string> export-status: "";
+    in property <bool> export-success: false;
+    in property <string> export-summary: "";
+    in property <string> export-warnings: "";
+
+    // ---- 回调 ----
+    callback close();
+    callback pick-folder();
+    callback toggle-subdirs(bool);
+    callback pick-pdf();
+    callback go-to-pairing();
+    callback back-to-setup();
+    callback toggle-only-anomalies(bool);
+    callback auto-pair();
+    callback sequential-pair();
+    callback toggle-row-enabled(int);
+    callback move-row(int, int);
+    callback open-paper-picker(int);
+    callback close-paper-picker();
+    callback select-paper(int, int);
+    callback rename-row(int, string);
+    callback preview-paper(int);
+    callback close-preview();
+    callback start-export();
+    callback cancel-export();
+    callback open-exported-pack();
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    visible: root.show || self.opacity > 0.01;
+    opacity: root.show ? 1.0 : 0.0;
+    background: Theme.bg-overlay;
+    animate opacity { duration: 180ms; easing: ease-out; }
+
+    TouchArea {
+        enabled: root.show && !root.exporting;
+        clicked => { root.close(); }
+    }
+
+    modal-box := Rectangle {
+        width: min(900px, parent.width - 32px);
+        height: min(680px, parent.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: max(0px, (parent.height - self.height) / 2) + (root.show ? 0px : 16px);
+        animate y { duration: 200ms; easing: ease-out; }
+        background: Theme.bg-card;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+        clip: true;
+
+        TouchArea { enabled: root.show; }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            // ================= 顶部标题与步骤条 =================
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                cross-axis-alignment: center;
+
+                RiIcon { icon: Ri.merge; icon-size: 18px; icon-color: Theme.primary; }
+                Text {
+                    text: "批量配对导出合集课包 (.limepack)";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text-title;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+
+                // 三步指示器
+                HorizontalLayout {
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    for s in [
+                        { id: 0, label: "1. 选择素材" },
+                        { id: 1, label: "2. 核对配对" },
+                        { id: 2, label: "3. 批量导出" },
+                    ] : Rectangle {
+                        height: 26px;
+                        border-radius: 13px;
+                        background: root.step == s.id ? Theme.primary-soft : (root.step > s.id ? Theme.success-soft : Theme.bg-subtle);
+                        border-width: 1px;
+                        border-color: root.step == s.id ? Theme.primary-border : (root.step > s.id ? Theme.success-border : Theme.border-light);
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: center;
+                            Text {
+                                text: s.label;
+                                font-size: 11px;
+                                font-weight: root.step == s.id ? 700 : 500;
+                                color: root.step == s.id ? Theme.primary-text : (root.step > s.id ? Theme.success-text : Theme.text-muted);
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { width: 4px; }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: (!root.exporting && close-touch.has-hover) ? Theme.bg-hover : transparent;
+                    RiIcon {
+                        icon: Ri.close;
+                        icon-size: 16px;
+                        icon-color: root.exporting ? Theme.border-hover : (close-touch.has-hover ? Theme.text-title : Theme.text-muted);
+                    }
+                    close-touch := TouchArea {
+                        enabled: !root.exporting;
+                        mouse-cursor: root.exporting ? default : pointer;
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-light; }
+
+            // ================= 步骤 1：选择素材与选项 =================
+            if root.step == 0 : ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: modal-box.width - 42px;
+                    spacing: 14px;
+
+                    // 卡片 A：音频文件夹
+                    Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.audio-count > 0 ? Theme.success-border : Theme.border-light;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                cross-axis-alignment: center;
+                                RiIcon { icon: Ri.folder-open; icon-size: 18px; icon-color: Theme.primary; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: "1. 音频文件夹"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
+                                    Text {
+                                        text: root.folder-path != "" ? root.folder-path : "选择包含多条听力音频的文件夹（支持 mp3 / wav / flac / ogg / m4a / aac / opus）";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                                RiButton {
+                                    icon: Ri.folder-add;
+                                    text: root.folder-scanning ? "扫描中…" : "选择音频文件夹";
+                                    enabled: !root.folder-scanning;
+                                    btn-height: 32px;
+                                    clicked => { root.pick-folder(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                cross-axis-alignment: center;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.folder-summary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: root.audio-count > 0 ? Theme.success-text : Theme.text-secondary;
+                                }
+                                RiButton {
+                                    icon: root.include-subdirs ? Ri.check : "";
+                                    text: "包含子目录";
+                                    active: root.include-subdirs;
+                                    enabled: !root.folder-scanning;
+                                    btn-height: 28px;
+                                    h-pad: 10px;
+                                    clicked => {
+                                        root.include-subdirs = !root.include-subdirs;
+                                        root.toggle-subdirs(root.include-subdirs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 卡片 B：试题 PDF
+                    Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: root.pdf-ready ? Theme.success-border : Theme.border-light;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                cross-axis-alignment: center;
+                                RiIcon { icon: Ri.survey; icon-size: 18px; icon-color: Theme.primary; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text { text: "2. 扫描版试题 PDF"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
+                                    Text {
+                                        text: root.pdf-path != "" ? root.pdf-path : "选择包含多套听力试卷的扫描版 PDF，系统将自动提取试卷目录并按需 OCR";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                                RiButton {
+                                    icon: Ri.file-sub;
+                                    text: root.pdf-scanning ? "扫描目录中…" : "选择试题 PDF";
+                                    enabled: !root.pdf-scanning;
+                                    btn-height: 32px;
+                                    clicked => { root.pick-pdf(); }
+                                }
+                            }
+                            Text {
+                                text: root.pdf-summary;
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: root.pdf-ready ? Theme.success-text : Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                            if root.pdf-scanning : Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.border-light;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px;
+                                    width: parent.width * max(0.02, min(1.0, root.pdf-progress));
+                                    height: 100%;
+                                    border-radius: 3px;
+                                    background: Theme.primary;
+                                }
+                            }
+                        }
+                    }
+
+                    // 卡片 C：打包与解析选项
+                    Rectangle {
+                        background: Theme.bg-subtle;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            Text { text: "3. 合集课包选项"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                cross-axis-alignment: center;
+                                Text { text: "课包标题"; font-size: 12px; color: Theme.text-secondary; width: 70px; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.pack-title;
+                                    placeholder-text: "例如：高考英语听力模拟题 1-12";
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                cross-axis-alignment: center;
+                                Text { text: "试卷模式"; font-size: 12px; color: Theme.text-secondary; width: 70px; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for m in [
+                                        { id: 0, label: "自动识别" },
+                                        { id: 1, label: "天津高考" },
+                                        { id: 2, label: "全国高考" },
+                                        { id: 3, label: "四六级" },
+                                    ] : RiButton {
+                                        text: m.label;
+                                        active: root.exercise-mode == m.id;
+                                        btn-height: 28px;
+                                        h-pad: 10px;
+                                        clicked => { root.exercise-mode = m.id; }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                RiButton {
+                                    icon: root.auto-analyze ? Ri.check : "";
+                                    text: "缺失缓存时自动切分章节";
+                                    active: root.auto-analyze;
+                                    btn-height: 30px;
+                                    clicked => { root.auto-analyze = !root.auto-analyze; }
+                                }
+                                RiButton {
+                                    icon: root.auto-transcribe ? Ri.check : "";
+                                    text: "缺失字幕时自动 ASR 转写";
+                                    active: root.auto-transcribe;
+                                    btn-height: 30px;
+                                    clicked => { root.auto-transcribe = !root.auto-transcribe; }
+                                }
+                                RiButton {
+                                    icon: root.write-back-store ? Ri.check : "";
+                                    text: "同步回写本地媒体库";
+                                    active: root.write-back-store;
+                                    btn-height: 30px;
+                                    clicked => { root.write-back-store = !root.write-back-store; }
+                                }
+                            }
+
+                            if root.auto-transcribe : Text {
+                                text: "提示：自动 ASR 转写会优先复用本地数据库与同目录 .limed 已有字幕；对未转写音频批量跑 Whisper 耗时较长。";
+                                font-size: 11px;
+                                color: Theme.amber-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.error-msg != "" : Rectangle {
+                        background: Theme.danger-soft;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.danger;
+                        HorizontalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.error-msg;
+                                font-size: 12px;
+                                color: Theme.danger-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ================= 步骤 2：核对配对与人工调整 =================
+            if root.step == 1 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                // 统计与快捷工具栏
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    Rectangle {
+                        height: 26px; border-radius: 6px; background: Theme.success-soft; border-width: 1px; border-color: Theme.success-border;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; alignment: center;
+                            Text { text: "高置信 " + root.matched-count; font-size: 11px; font-weight: 600; color: Theme.success-text; vertical-alignment: center; }
+                        }
+                    }
+                    if root.review-count > 0 : Rectangle {
+                        height: 26px; border-radius: 6px; background: Theme.amber-soft; border-width: 1px; border-color: Theme.amber-border;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; alignment: center;
+                            Text { text: "需确认 " + root.review-count; font-size: 11px; font-weight: 600; color: Theme.amber-text; vertical-alignment: center; }
+                        }
+                    }
+                    if root.conflict-count > 0 : Rectangle {
+                        height: 26px; border-radius: 6px; background: Theme.danger-soft; border-width: 1px; border-color: Theme.danger;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; alignment: center;
+                            Text { text: "冲突 " + root.conflict-count; font-size: 11px; font-weight: 600; color: Theme.danger-text; vertical-alignment: center; }
+                        }
+                    }
+                    Rectangle {
+                        height: 26px; border-radius: 6px; background: Theme.bg-subtle; border-width: 1px; border-color: Theme.border-normal;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; alignment: center;
+                            Text { text: "未匹配 " + root.unmatched-count; font-size: 11px; font-weight: 500; color: Theme.text-muted; vertical-alignment: center; }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    RiButton {
+                        icon: root.only-anomalies ? Ri.check : "";
+                        text: "仅看异常项";
+                        active: root.only-anomalies;
+                        btn-height: 28px;
+                        h-pad: 10px;
+                        clicked => {
+                            root.only-anomalies = !root.only-anomalies;
+                            root.toggle-only-anomalies(root.only-anomalies);
+                        }
+                    }
+                    RiButton {
+                        text: "按顺序一一对应";
+                        btn-height: 28px;
+                        h-pad: 10px;
+                        clicked => { root.sequential-pair(); }
+                    }
+                    RiButton {
+                        text: "恢复自动配对";
+                        btn-height: 28px;
+                        h-pad: 10px;
+                        clicked => { root.auto-pair(); }
+                    }
+                }
+
+                if root.conflict-count > 0 : Rectangle {
+                    background: Theme.amber-light;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.amber-border;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; padding-top: 7px; padding-bottom: 7px;
+                        spacing: 8px;
+                        RiIcon { icon: Ri.info; icon-size: 14px; icon-color: Theme.amber-text; }
+                        Text {
+                            text: "检测到多条音频指向同一套试卷（常见于英音/美音双轨），导出时该试卷仅 OCR 一次；若为误配请点击右侧试卷按钮调整。";
+                            font-size: 11px;
+                            color: Theme.amber-text;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // 配对表格列表
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg-subtle;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border-light;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        VerticalLayout {
+                            width: modal-box.width - 44px;
+                            padding: 8px;
+                            spacing: 6px;
+
+                            if root.rows.length == 0 : Rectangle {
+                                height: 120px;
+                                Text {
+                                    text: root.only-anomalies ? "太棒了，当前没有异常或未匹配项！" : "暂无音频条目";
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            for row in root.rows : Rectangle {
+                                height: 54px;
+                                border-radius: 8px;
+                                background: row.enabled ? Theme.bg-card : Theme.bg-canvas;
+                                border-width: 1px;
+                                border-color: !row.enabled ? Theme.border-light :
+                                    (row.confidence == 2 ? Theme.danger :
+                                    (row.confidence == 1 ? Theme.amber-border : Theme.border-normal));
+                                opacity: row.enabled ? 1.0 : 0.6;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    cross-axis-alignment: center;
+
+                                    // 勾选框
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 5px;
+                                        background: row.enabled ? Theme.primary : Theme.bg-card;
+                                        border-width: 1px;
+                                        border-color: row.enabled ? Theme.primary : Theme.border-hover;
+                                        if row.enabled : RiIcon { icon: Ri.check; icon-size: 13px; icon-color: #ffffff; }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-row-enabled(row.row-index); }
+                                        }
+                                    }
+
+                                    // 上下排序按钮
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 20px; height: 18px; border-radius: 4px;
+                                            background: up-ta.has-hover ? Theme.bg-hover : transparent;
+                                            RiIcon { icon: Ri.arrow-up-s; icon-size: 13px; icon-color: Theme.text-secondary; }
+                                            up-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.move-row(row.row-index, -1); }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 20px; height: 18px; border-radius: 4px;
+                                            background: dn-ta.has-hover ? Theme.bg-hover : transparent;
+                                            RiIcon { icon: Ri.arrow-down-s; icon-size: 13px; icon-color: Theme.text-secondary; }
+                                            dn-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.move-row(row.row-index, 1); }
+                                            }
+                                        }
+                                    }
+
+                                    // 音频标题 + 元信息
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Text {
+                                                text: row.title;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.text-title;
+                                                overflow: elide;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Rectangle {
+                                                width: 22px; height: 22px; border-radius: 5px;
+                                                background: edit-ta.has-hover ? Theme.bg-hover : transparent;
+                                                RiIcon { icon: Ri.edit; icon-size: 13px; icon-color: Theme.text-muted; }
+                                                edit-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.rename-row-index = row.row-index;
+                                                        root.rename-text = row.title;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: row.duration-str; font-size: 11px; color: Theme.text-muted; }
+                                            Text { text: row.cache-badge; font-size: 11px; color: Theme.text-secondary; overflow: elide; }
+                                        }
+                                    }
+
+                                    // 匹配置信徽章
+                                    Rectangle {
+                                        width: 56px;
+                                        height: 22px;
+                                        border-radius: 6px;
+                                        background: row.confidence == 0 ? Theme.success-soft :
+                                            (row.confidence == 1 ? Theme.amber-soft :
+                                            (row.confidence == 2 ? Theme.danger-soft : Theme.bg-subtle));
+                                        Text {
+                                            text: row.confidence-label;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: row.confidence == 0 ? Theme.success-text :
+                                                (row.confidence == 1 ? Theme.amber-text :
+                                                (row.confidence == 2 ? Theme.danger-text : Theme.text-muted));
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // 试卷选择按钮（触发共享浮层）
+                                    Rectangle {
+                                        width: 240px;
+                                        height: 32px;
+                                        border-radius: 7px;
+                                        background: pick-ta.has-hover ? Theme.bg-hover : Theme.bg-subtle;
+                                        border-width: 1px;
+                                        border-color: pick-ta.has-hover ? Theme.primary-border : Theme.border-normal;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+                                            cross-axis-alignment: center;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: row.paper-title;
+                                                font-size: 12px;
+                                                color: row.paper-idx >= 0 ? Theme.text-main : Theme.text-muted;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            RiIcon { icon: Ri.arrow-down-s; icon-size: 14px; icon-color: Theme.text-muted; }
+                                        }
+                                        pick-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-paper-picker(row.row-index); }
+                                        }
+                                    }
+
+                                    // 预览按钮
+                                    RiButton {
+                                        icon: Ri.eye;
+                                        enabled: row.paper-idx >= 0;
+                                        btn-height: 30px;
+                                        h-pad: 8px;
+                                        clicked => { root.preview-paper(row.row-index); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ================= 步骤 3：导出进度与完成汇总 =================
+            if root.step == 2 : VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 16px;
+
+                if root.exporting : Rectangle {
+                    background: Theme.bg-subtle;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border-light;
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+                            RiIcon { icon: Ri.cpu; icon-size: 20px; icon-color: Theme.primary; }
+                            Text {
+                                text: root.export-stage != "" ? root.export-stage : "正在执行批量导出…";
+                                font-size: 15px;
+                                font-weight: 700;
+                                color: Theme.text-title;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: Math.round(root.export-progress * 100) + "%";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.primary-text;
+                            }
+                        }
+                        Rectangle {
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.border-light;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * max(0.02, min(1.0, root.export-progress));
+                                height: 100%;
+                                border-radius: 5px;
+                                background: Theme.primary;
+                            }
+                        }
+                        Text {
+                            text: root.export-status;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !root.exporting : Rectangle {
+                    background: root.export-success ? Theme.success-soft : Theme.danger-soft;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: root.export-success ? Theme.success-border : Theme.danger;
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+                            RiIcon {
+                                icon: root.export-success ? Ri.check : Ri.info;
+                                icon-size: 20px;
+                                icon-color: root.export-success ? Theme.success-text : Theme.danger-text;
+                            }
+                            Text {
+                                text: root.export-success ? "合集课包导出成功" : "导出未完成";
+                                font-size: 16px;
+                                font-weight: 700;
+                                color: root.export-success ? Theme.success-text : Theme.danger-text;
+                            }
+                        }
+                        Text {
+                            text: root.export-summary;
+                            font-size: 13px;
+                            color: Theme.text-main;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !root.exporting && root.export-warnings != "" : Rectangle {
+                    background: Theme.amber-light;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.amber-border;
+                    height: 150px;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        Text { text: "注意事项 / 警告清单"; font-size: 12px; font-weight: 700; color: Theme.amber-text; }
+                        TextEdit {
+                            vertical-stretch: 1;
+                            text: root.export-warnings;
+                            read-only: true;
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-light; }
+
+            // ================= 底部操作栏 =================
+            HorizontalLayout {
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                if root.step == 0 : Text {
+                    horizontal-stretch: 1;
+                    text: root.audio-count > 0 && root.pdf-ready
+                        ? "已就绪：" + root.audio-count + " 条音频 · " + root.paper-count + " 套试卷"
+                        : "请先选择音频文件夹与扫描版试题 PDF";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                }
+                if root.step == 0 : RiButton {
+                    text: "取消";
+                    clicked => { root.close(); }
+                }
+                if root.step == 0 : RiButton {
+                    text: "下一步：自动配对";
+                    primary: true;
+                    enabled: root.audio-count > 0 && root.pdf-ready && !root.folder-scanning && !root.pdf-scanning;
+                    clicked => { root.go-to-pairing(); }
+                }
+
+                if root.step == 1 : Text {
+                    horizontal-stretch: 1;
+                    text: "将导出 " + root.enabled-count + " 轨（" + root.enabled-with-paper-count + " 轨含试题 · " + (root.enabled-count - root.enabled-with-paper-count) + " 轨仅音频）";
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-secondary;
+                }
+                if root.step == 1 : RiButton {
+                    icon: Ri.arrow-left;
+                    text: "上一步";
+                    clicked => { root.back-to-setup(); }
+                }
+                if root.step == 1 : RiButton {
+                    icon: Ri.save;
+                    text: "导出合集课包 (.limepack)";
+                    primary: true;
+                    enabled: root.enabled-count > 0;
+                    clicked => { root.start-export(); }
+                }
+
+                if root.step == 2 : Rectangle { horizontal-stretch: 1; }
+                if root.step == 2 && root.exporting : RiButton {
+                    text: "取消导出";
+                    clicked => { root.cancel-export(); }
+                }
+                if root.step == 2 && !root.exporting && !root.export-success : RiButton {
+                    text: "返回配对列表";
+                    clicked => { root.step = 1; }
+                }
+                if root.step == 2 && !root.exporting && root.export-success : RiButton {
+                    icon: Ri.folder-open;
+                    text: "立即打开课包";
+                    primary: true;
+                    clicked => { root.open-exported-pack(); }
+                }
+                if root.step == 2 && !root.exporting : RiButton {
+                    text: root.export-success ? "完成" : "关闭";
+                    clicked => { root.close(); }
+                }
+            }
+        }
+
+        // ================= 共享试卷选择浮层 =================
+        if root.picker-row-index >= 0 : Rectangle {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            background: Theme.bg-overlay;
+            TouchArea { clicked => { root.close-paper-picker(); } }
+
+            Rectangle {
+                width: min(460px, parent.width - 48px);
+                height: min(440px, parent.height - 64px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Theme.bg-card;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border-normal;
+                clip: true;
+
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "为「" + root.picker-audio-title + "」选择试卷";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Theme.text-title;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            width: 24px; height: 24px; border-radius: 12px;
+                            background: close-pk.has-hover ? Theme.bg-hover : transparent;
+                            RiIcon { icon: Ri.close; icon-size: 14px; icon-color: Theme.text-muted; }
+                            close-pk := TouchArea { mouse-cursor: pointer; clicked => { root.close-paper-picker(); } }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-light; }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: min(460px, modal-box.width - 48px) - 34px;
+                            spacing: 4px;
+                            for opt in root.picker-options : Rectangle {
+                                height: 36px;
+                                border-radius: 7px;
+                                background: opt.selected ? Theme.primary-soft : (opt-ta.has-hover ? Theme.bg-hover : transparent);
+                                border-width: opt.selected ? 1px : 0px;
+                                border-color: Theme.primary-border;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    cross-axis-alignment: center;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: opt.title;
+                                        font-size: 12px;
+                                        font-weight: opt.selected ? 600 : 400;
+                                        color: opt.selected ? Theme.primary-text : (opt.paper-idx < 0 ? Theme.text-muted : Theme.text-main);
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if opt.used-count > 0 && opt.paper-idx >= 0 : Rectangle {
+                                        height: 20px;
+                                        border-radius: 4px;
+                                        background: Theme.bg-subtle;
+                                        border-width: 1px;
+                                        border-color: Theme.border-light;
+                                        HorizontalLayout {
+                                            padding-left: 6px; padding-right: 6px; alignment: center;
+                                            Text {
+                                                text: "已用 " + opt.used-count;
+                                                font-size: 10px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if opt.selected : RiIcon { icon: Ri.check; icon-size: 14px; icon-color: Theme.primary; }
+                                }
+                                opt-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-paper(root.picker-row-index, opt.paper-idx); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ================= 共享轨重命名浮层 =================
+        if root.rename-row-index >= 0 : Rectangle {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            background: Theme.bg-overlay;
+            TouchArea { clicked => { root.rename-row-index = -1; } }
+
+            Rectangle {
+                width: min(420px, parent.width - 48px);
+                height: 146px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Theme.bg-card;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border-normal;
+
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    Text { text: "修改课包轨标题"; font-size: 14px; font-weight: 700; color: Theme.text-title; }
+                    LineEdit {
+                        text <=> root.rename-text;
+                        placeholder-text: "输入在合集课包中显示的轨名称";
+                        accepted => {
+                            root.rename-row(root.rename-row-index, root.rename-text);
+                            root.rename-row-index = -1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        RiButton { text: "取消"; btn-height: 30px; clicked => { root.rename-row-index = -1; } }
+                        RiButton {
+                            text: "确定";
+                            primary: true;
+                            btn-height: 30px;
+                            clicked => {
+                                root.rename-row(root.rename-row-index, root.rename-text);
+                                root.rename-row-index = -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ================= 共享试卷预览浮层 =================
+        if root.show-preview : Rectangle {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            background: Theme.bg-overlay;
+            TouchArea { clicked => { root.close-preview(); } }
+
+            Rectangle {
+                width: min(640px, parent.width - 48px);
+                height: min(480px, parent.height - 64px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Theme.bg-card;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border-normal;
+
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        cross-axis-alignment: center;
+                        RiIcon { icon: Ri.survey; icon-size: 16px; icon-color: Theme.primary; }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "试卷预览 · " + root.preview-title;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-title;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            width: 24px; height: 24px; border-radius: 12px;
+                            background: close-pv.has-hover ? Theme.bg-hover : transparent;
+                            RiIcon { icon: Ri.close; icon-size: 14px; icon-color: Theme.text-muted; }
+                            close-pv := TouchArea { mouse-cursor: pointer; clicked => { root.close-preview(); } }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-light; }
+
+                    if root.preview-loading : Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: "正在 OCR 识别该套试卷（首次识别完成后会缓存到磁盘）…";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if !root.preview-loading : TextEdit {
+                        vertical-stretch: 1;
+                        text: root.preview-text;
+                        read-only: true;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        RiButton { text: "关闭"; btn-height: 30px; clicked => { root.close-preview(); } }
+                    }
+                }
+            }
+        }
+    }
+}

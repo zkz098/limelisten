@@ -355,39 +355,132 @@ fn finalize_catalog_titles(entries: &mut [PdfPaperEntry]) {
     }
 }
 
+/// 批量配对的置信等级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchConfidence {
+    /// 高置信度（≥ 90 分且唯一命中）。
+    High,
+    /// 中等置信度（40–89 分，建议人工复核）。
+    Medium,
+    /// 冲突（多条音频指向同一套试卷，如英音/美音双版本或命名重复）。
+    Conflict,
+    /// 未匹配（最高分 < 40，默认不绑定试题）。
+    Unmatched,
+}
+
+/// 批量配对结果中的单条音频绑定项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchMatchItem {
+    pub audio_idx: usize,
+    pub paper_idx: Option<usize>,
+    pub score: u32,
+    pub confidence: MatchConfidence,
+}
+
+/// 自然排序比较器：按数字块数值大小比较（使 `2.mp3` 排在 `10.mp3` 前），文本块忽略 ASCII 大小写。
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = &a[i0..i];
+            let nb = &b[j0..j];
+            let sa = na.trim_start_matches('0');
+            let sb = nb.trim_start_matches('0');
+            let ord = sa
+                .len()
+                .cmp(&sb.len())
+                .then_with(|| sa.cmp(sb))
+                .then_with(|| na.len().cmp(&nb.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ca = a[i..].chars().next().unwrap();
+            let cb = b[j..].chars().next().unwrap();
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += ca.len_utf8();
+            j += cb.len_utf8();
+        }
+    }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+}
+
+/// 计算单条音频文件名与单套试卷关键字的匹配置信分（0–100）。
+pub fn score_audio_paper_pair(raw_key: &str, audio_name: &str) -> u32 {
+    let audio_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(audio_name)).to_ascii_lowercase();
+    let key_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(raw_key)).to_ascii_lowercase();
+    if key_norm.is_empty() || audio_norm.is_empty() {
+        return 0;
+    }
+
+    let mut score = 0u32;
+    if contains_with_digit_boundary(&audio_norm, &key_norm) {
+        score = score.max(100);
+    }
+
+    let audio_set = extract_tagged_number(&audio_norm, "模拟试题");
+    let audio_paper = extract_paper_letter(&audio_norm);
+    let key_set = extract_tagged_number(&key_norm, "模拟试题");
+    let key_paper = extract_paper_letter(&key_norm);
+
+    if let (Some(as_n), Some(ks_n)) = (audio_set, key_set) {
+        if as_n == ks_n {
+            score = score.max(if audio_paper.is_some() && audio_paper == key_paper {
+                95
+            } else {
+                60
+            });
+        }
+    } else if audio_paper.is_some() && audio_paper == key_paper {
+        score = score.max(40);
+    }
+
+    if score == 0 && audio_norm.contains(&key_norm) {
+        score = 20;
+    }
+
+    // 兜底：若双方均无「模拟试题N」标签，但均包含清晰的通用序号（如 `Test 1` / `第1套` / `01.mp3`）
+    if score == 0 && audio_set.is_none() && key_set.is_none() {
+        if let (Some(an), Some(kn)) = (
+            extract_generic_index(&audio_norm),
+            extract_generic_index(&key_norm),
+        ) {
+            if an == kn {
+                score = if audio_paper.is_some() && audio_paper == key_paper {
+                    85
+                } else {
+                    50
+                };
+            }
+        }
+    }
+
+    score
+}
+
 /// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标及置信分值（避免 `模拟试题1` 误命中 `模拟试题10`）。
 pub fn pick_best_paper_with_score(keys: &[&str], audio_name: &str) -> (usize, u32) {
     if keys.is_empty() {
         return (0, 0);
     }
-    let audio_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(audio_name)).to_ascii_lowercase();
-    let audio_set = extract_tagged_number(&audio_norm, "模拟试题");
-    let audio_paper = extract_paper_letter(&audio_norm);
-
     let mut best_idx = 0usize;
     let mut best_score = 0u32;
     for (idx, &raw_key) in keys.iter().enumerate() {
-        let key_norm = collapse_ascii_ws(&normalize_fullwidth_ascii(raw_key)).to_ascii_lowercase();
-        let mut score = 0u32;
-        if contains_with_digit_boundary(&audio_norm, &key_norm) {
-            score = score.max(100);
-        }
-        let key_set = extract_tagged_number(&key_norm, "模拟试题");
-        let key_paper = extract_paper_letter(&key_norm);
-        if let (Some(as_n), Some(ks_n)) = (audio_set, key_set) {
-            if as_n == ks_n {
-                score = score.max(if audio_paper.is_some() && audio_paper == key_paper {
-                    95
-                } else {
-                    60
-                });
-            }
-        } else if audio_paper.is_some() && audio_paper == key_paper {
-            score = score.max(40);
-        }
-        if score == 0 && !key_norm.is_empty() && audio_norm.contains(&key_norm) {
-            score = 20;
-        }
+        let score = score_audio_paper_pair(raw_key, audio_name);
         if score > best_score {
             best_score = score;
             best_idx = idx;
@@ -399,6 +492,124 @@ pub fn pick_best_paper_with_score(keys: &[&str], audio_name: &str) -> (usize, u3
 /// 根据音频文件名在候选试卷标题/关键字列表中匹配最佳下标（避免 `模拟试题1` 误命中 `模拟试题10`）。
 pub fn pick_best_paper_index(keys: &[&str], audio_name: &str) -> usize {
     pick_best_paper_with_score(keys, audio_name).0
+}
+
+/// 批量将多条音频与多套 PDF 试卷进行全局配对：
+/// 1. 先按分数降序做无冲突一对一贪心匹配（阈值 ≥ 40）；
+/// 2. 未抢到试卷但最高分 ≥ 40 的音频仍指向最佳试卷并标记 `Conflict`（同时将原占用者也标为 `Conflict` 以便人工确认）；
+/// 3. 最高分 < 40 的音频置为 `paper_idx: None` + `Unmatched`，避免误绑第 0 套。
+pub fn match_audios_to_papers(audio_names: &[&str], paper_keys: &[&str]) -> Vec<BatchMatchItem> {
+    const MIN_MATCH_SCORE: u32 = 40;
+    const HIGH_CONF_SCORE: u32 = 90;
+    let n_audio = audio_names.len();
+    let n_paper = paper_keys.len();
+
+    let mut result: Vec<BatchMatchItem> = (0..n_audio)
+        .map(|i| BatchMatchItem {
+            audio_idx: i,
+            paper_idx: None,
+            score: 0,
+            confidence: MatchConfidence::Unmatched,
+        })
+        .collect();
+    if n_audio == 0 || n_paper == 0 {
+        return result;
+    }
+
+    let mut scores = vec![vec![0u32; n_paper]; n_audio];
+    let mut edges: Vec<(u32, usize, usize)> = Vec::new();
+    for (ai, &aname) in audio_names.iter().enumerate() {
+        let mut row_max = 0u32;
+        for (pi, &pkey) in paper_keys.iter().enumerate() {
+            let s = score_audio_paper_pair(pkey, aname);
+            scores[ai][pi] = s;
+            row_max = row_max.max(s);
+        }
+        // 高置信精确命中的音频禁止降级到低分兄弟试卷（例如 试卷A 被占用时不应误配到 试卷B）
+        let threshold = if row_max >= HIGH_CONF_SCORE {
+            HIGH_CONF_SCORE
+        } else {
+            MIN_MATCH_SCORE
+        };
+        for (pi, &s) in scores[ai].iter().enumerate() {
+            if s >= threshold {
+                edges.push((s, ai, pi));
+            }
+        }
+    }
+    edges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut audio_used = vec![false; n_audio];
+    let mut paper_owner: Vec<Option<usize>> = vec![None; n_paper];
+
+    for (score, ai, pi) in edges {
+        if audio_used[ai] || paper_owner[pi].is_some() {
+            continue;
+        }
+        audio_used[ai] = true;
+        paper_owner[pi] = Some(ai);
+        result[ai] = BatchMatchItem {
+            audio_idx: ai,
+            paper_idx: Some(pi),
+            score,
+            confidence: if score >= HIGH_CONF_SCORE {
+                MatchConfidence::High
+            } else {
+                MatchConfidence::Medium
+            },
+        };
+    }
+
+    // 处理未抢到唯一试卷但仍有候选高分的音频（例如英音/美音双轨共用同一试卷）
+    for ai in 0..n_audio {
+        if audio_used[ai] {
+            continue;
+        }
+        let mut best_pi = None;
+        let mut best_score = 0u32;
+        for (pi, &s) in scores[ai].iter().enumerate() {
+            if s > best_score {
+                best_score = s;
+                best_pi = Some(pi);
+            }
+        }
+        if let Some(pi) = best_pi.filter(|_| best_score >= MIN_MATCH_SCORE) {
+            result[ai] = BatchMatchItem {
+                audio_idx: ai,
+                paper_idx: Some(pi),
+                score: best_score,
+                confidence: MatchConfidence::Conflict,
+            };
+            if let Some(owner_ai) = paper_owner[pi] {
+                result[owner_ai].confidence = MatchConfidence::Conflict;
+            }
+        }
+    }
+
+    result
+}
+
+fn extract_generic_index(text: &str) -> Option<usize> {
+    for prefix in [
+        "test", "unit", "set", "lesson", "track", "model", "第", "套", "试卷", "试题",
+    ] {
+        if let Some(n) = extract_tagged_number(text, prefix) {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    // 纯数字开头，如 `01.mp3` 或 `12 听力.mp3`
+    let trimmed = text.trim_start();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() && digits.len() <= 3 {
+        if let Ok(n) = digits.parse::<usize>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn collapse_ascii_ws(s: &str) -> String {

@@ -226,3 +226,56 @@ run /ran/ drop off
     assert!(!norm.contains("U宝典"), "{norm}");
     assert!(!norm.contains("drop off"), "{norm}");
 }
+
+#[test]
+fn natural_sort_orders_numeric_chunks_by_value() {
+    let mut names = vec!["10.mp3", "2.mp3", "1.mp3", "模拟试题10.mp3", "模拟试题2.mp3"];
+    names.sort_by(|a, b| natural_cmp(a, b));
+    assert_eq!(
+        names,
+        vec!["1.mp3", "2.mp3", "10.mp3", "模拟试题2.mp3", "模拟试题10.mp3"]
+    );
+}
+
+#[test]
+fn batch_match_handles_exact_conflict_and_unmatched() {
+    let papers = vec![
+        "模拟试题1 试卷A",
+        "模拟试题1 试卷B",
+        "模拟试题2 试卷A",
+        "模拟试题10 试卷A",
+    ];
+    let audios = vec![
+        "001 模拟试题1 试卷A 英音.mp3",
+        "002 模拟试题1 试卷A 美音.mp3",
+        "003 模拟试题10 试卷A.mp3",
+        "开场试音说明.mp3",
+    ];
+    let matches = match_audios_to_papers(&audios, &papers);
+    assert_eq!(matches.len(), 4);
+
+    // 两条音频抢同一套「模拟试题1 试卷A」，双方均标为 Conflict
+    assert_eq!(matches[0].paper_idx, Some(0));
+    assert_eq!(matches[0].confidence, MatchConfidence::Conflict);
+    assert_eq!(matches[1].paper_idx, Some(0));
+    assert_eq!(matches[1].confidence, MatchConfidence::Conflict);
+
+    // 模拟试题10 试卷A 唯一高置信命中
+    assert_eq!(matches[2].paper_idx, Some(3));
+    assert_eq!(matches[2].confidence, MatchConfidence::High);
+
+    // 无关音频不被误绑到第 0 套
+    assert_eq!(matches[3].paper_idx, None);
+    assert_eq!(matches[3].confidence, MatchConfidence::Unmatched);
+}
+
+#[test]
+fn batch_match_supports_generic_numbered_names() {
+    let papers = vec!["Test 1", "Test 2", "Test 10"];
+    let audios = vec!["02.mp3", "10_listening.mp3", "01.mp3"];
+    let matches = match_audios_to_papers(&audios, &papers);
+    assert_eq!(matches[0].paper_idx, Some(1));
+    assert_eq!(matches[0].confidence, MatchConfidence::Medium);
+    assert_eq!(matches[1].paper_idx, Some(2));
+    assert_eq!(matches[2].paper_idx, Some(0));
+}

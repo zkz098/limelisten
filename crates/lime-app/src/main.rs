@@ -13,6 +13,7 @@
 //!
 //! 默认（无参数）：启动 Slint 图形界面。
 
+mod batch_pack;
 mod cli;
 mod download;
 mod exercise_sync;
