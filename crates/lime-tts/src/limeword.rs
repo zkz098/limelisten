@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn roundtrip_encode_decode() {
-        let mut pack = LimeWordPack::new("af_heart", 0.95, 24_000);
+        let mut pack = LimeWordPack::new("harper", 0.95, 24_000);
         pack.insert_f32("Listening,", &[0.0, 0.5, -0.5, 0.25]);
         pack.insert_f32("apple", &[0.1, -0.1, 0.2]);
 
@@ -254,7 +254,7 @@ mod tests {
         let decoded = LimeWordPack::decode(&raw).unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded.sample_rate, 24_000);
-        assert_eq!(decoded.meta.voice_id, "af_heart");
+        assert_eq!(decoded.meta.voice_id, "harper");
 
         let (samples, sr) = decoded.get_f32("listening").unwrap();
         assert_eq!(sr, 24_000);

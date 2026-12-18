@@ -3,7 +3,7 @@
 use crate::tts::TtsController;
 use crate::tts_session::WordReadConfig;
 use crate::{paths, word_presets, MainWindow, WordListEntry};
-use lime_tts::POCKET_DEFAULT_VOICE_ID;
+use lime_tts::PHONON_DEFAULT_VOICE_ID;
 use slint::{ComponentHandle as _, Model as _, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -193,7 +193,7 @@ fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
     let voice_id = if voice_id.is_empty() {
         paths::active_tts_engine()
             .map(lime_tts::default_voice_for)
-            .unwrap_or(POCKET_DEFAULT_VOICE_ID)
+            .unwrap_or(PHONON_DEFAULT_VOICE_ID)
             .to_string()
     } else {
         voice_id
@@ -238,26 +238,7 @@ fn ensure_tts_for_current_mode(ui: &MainWindow) -> bool {
             ui.set_show_bench_modal(true);
             return false;
         }
-        if !lime_tts::vc_runtime_available() {
-            ui.set_status(lime_tts::vc_runtime_missing_message().into());
-            crate::tts::refresh_tts_ui(ui);
-            ui.set_settings_tab(2);
-            ui.set_show_bench_modal(true);
-            crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
-            return false;
-        }
         return true;
-    }
-    if paths::tts_installed()
-        && !lime_tts::vc_runtime_available()
-        && paths::find_limeword_packs().is_empty()
-    {
-        ui.set_status(lime_tts::vc_runtime_missing_message().into());
-        crate::tts::refresh_tts_ui(ui);
-        ui.set_settings_tab(2);
-        ui.set_show_bench_modal(true);
-        crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
-        return false;
     }
     if !paths::tts_ready() {
         ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());

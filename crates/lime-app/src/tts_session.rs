@@ -3,7 +3,7 @@
 use crate::{paths, MainWindow};
 use crossbeam_channel::Receiver;
 use lime_audio::OneShotPlayer;
-use lime_tts::{TtsConfig, TtsService, POCKET_DEFAULT_VOICE_ID};
+use lime_tts::{TtsConfig, TtsService, PHONON_DEFAULT_VOICE_ID};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 fn is_fatal_tts_error(msg: &str) -> bool {
     lime_tts::is_vc_runtime_error(msg)
         || msg.contains("ONNX Runtime")
-        || msg.contains("加载 Kokoro 模型失败")
-        || msg.contains("加载 Pocket TTS")
-        || msg.contains("下载 Kokoro-82M")
+        || msg.contains("加载 Phonon")
+        || msg.contains("初始化 Phonon")
         || msg.contains("下载本地带读引擎")
         || msg.contains("下载本地推理引擎")
 }
@@ -114,7 +113,7 @@ impl ReadSession {
             active: false,
             paused: false,
             config: WordReadConfig {
-                voice_id: POCKET_DEFAULT_VOICE_ID.to_string(),
+                voice_id: PHONON_DEFAULT_VOICE_ID.to_string(),
                 speed: 0.95,
                 repeat_count: 1,
                 smart_pause: true,
@@ -173,17 +172,6 @@ fn push_wr_status(ui_weak: &slint::Weak<MainWindow>, live_status: String) {
     });
 }
 
-fn default_tts_threads() -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    match cores {
-        0..=2 => 2,
-        3..=4 => 3,
-        _ => 4,
-    }
-}
-
 fn ensure_service_and_player(
     service: &mut Option<TtsService>,
     player: &mut Option<Arc<OneShotPlayer>>,
@@ -193,40 +181,25 @@ fn ensure_service_and_player(
 ) -> Result<(), String> {
     let svc = if let Some(svc) = service.as_mut() {
         if refresh_paths {
-            let dylib = paths::find_onnxruntime_dylib();
-            let pocket_dir = paths::find_pocket_bundle_dir();
-            let model = paths::find_tts_model();
-            let voices = paths::find_tts_voices();
+            let phonon_dir = paths::find_phonon_bundle_dir();
             let packs = paths::find_limeword_packs();
-            let has_engine =
-                dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
-            if packs.is_empty() && !has_engine {
+            if packs.is_empty() && phonon_dir.is_none() {
                 return Err("请先下载带读引擎或导入 .limeword".to_string());
             }
-            svc.update_pocket_dir(pocket_dir);
-            svc.update_paths(dylib, model, voices);
+            svc.update_phonon_dir(phonon_dir);
             svc.ensure_limeword_packs(&packs);
         }
         svc
     } else {
-        let dylib = paths::find_onnxruntime_dylib();
-        let pocket_dir = paths::find_pocket_bundle_dir();
-        let model = paths::find_tts_model();
-        let voices = paths::find_tts_voices();
+        let phonon_dir = paths::find_phonon_bundle_dir();
         let packs = paths::find_limeword_packs();
-        let has_engine =
-            dylib.is_some() && (pocket_dir.is_some() || (model.is_some() && voices.is_some()));
-        if packs.is_empty() && !has_engine {
+        if packs.is_empty() && phonon_dir.is_none() {
             return Err("请先下载带读引擎或导入 .limeword".to_string());
         }
         let mut created = TtsService::new(TtsConfig {
-            dylib_path: dylib,
-            pocket_dir,
-            model_path: model,
-            voices_path: voices,
+            phonon_dir,
             voice_id: voice_id.to_string(),
             speed,
-            threads: default_tts_threads(),
         });
         created.ensure_limeword_packs(&packs);
         service.insert(created)
@@ -693,7 +666,10 @@ mod tests {
         ));
         assert!(super::is_fatal_tts_error("加载 ONNX Runtime 失败: error"));
         assert!(super::is_fatal_tts_error(
-            "长段文本带读需要下载 Kokoro-82M 本地推理引擎"
+            "加载 Phonon 31M 模型目录失败: not found"
+        ));
+        assert!(super::is_fatal_tts_error(
+            "长段文本带读需要下载本地带读引擎"
         ));
         assert!(!super::is_fatal_tts_error("句子中不包含可朗读的英文内容"));
     }

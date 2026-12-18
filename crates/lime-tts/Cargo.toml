@@ -10,7 +10,6 @@ lime-core = { path = "../lime-core" }
 serde.workspace = true
 serde_json.workspace = true
 ort.workspace = true
-ndarray.workspace = true
+ptts.workspace = true
 zstd.workspace = true
-zip.workspace = true
 signalsmith-stretch.workspace = true

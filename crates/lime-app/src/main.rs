@@ -167,7 +167,7 @@ fn main() -> anyhow::Result<()> {
             );
             let default_voice = paths::active_tts_engine()
                 .map(lime_tts::default_voice_for)
-                .unwrap_or(lime_tts::POCKET_DEFAULT_VOICE_ID);
+                .unwrap_or(lime_tts::PHONON_DEFAULT_VOICE_ID);
             let voice = args.get(3).map(|s| s.as_str()).unwrap_or(default_voice);
             let count = tts::build_limeword_pack(Path::new(input), Path::new(output), voice, 0.95)?;
             println!("已生成 .limeword 词库: {output}（共 {count} 词）");

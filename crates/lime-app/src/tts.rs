@@ -1,11 +1,11 @@
-//! 单词带读控制器：管理 Kokoro-82M 本地 TTS 推理线程、短音频输出与模型一键下载。
+//! 单词带读控制器：管理本地 Phonon 31M 纯 Rust TTS 推理线程、短音频输出与模型一键下载。
 
 use crate::tts_session::{worker_loop, TtsCmd, WordReadConfig};
 use crate::{paths, MainWindow};
 use crossbeam_channel::{bounded, Sender};
 use lime_tts::{
     default_voice_for, preset_voices_for, LimeWordPack, TtsConfig, TtsEngineKind, TtsService,
-    POCKET_DEFAULT_VOICE_ID, POCKET_PRESET_VOICES, POCKET_SAMPLE_RATE, PRESET_VOICES,
+    PHONON_DEFAULT_VOICE_ID, PHONON_PRESET_VOICES, PHONON_SAMPLE_RATE,
 };
 use slint::ComponentHandle as _;
 use std::io::Read;
@@ -40,17 +40,6 @@ impl TtsController {
             ui.set_status("请先下载单词带读引擎或放入 .limeword 词库包".into());
             ui.set_settings_tab(2);
             ui.set_show_bench_modal(true);
-            return;
-        }
-        if paths::tts_installed()
-            && !lime_tts::vc_runtime_available()
-            && paths::find_limeword_packs().is_empty()
-        {
-            ui.set_status(lime_tts::vc_runtime_missing_message().into());
-            refresh_tts_ui(ui);
-            ui.set_settings_tab(2);
-            ui.set_show_bench_modal(true);
-            crate::tts_session::prompt_vc_runtime_once(&ui.as_weak());
             return;
         }
         let clean = lime_tts::g2p::normalize_word(raw_word);
@@ -228,23 +217,13 @@ fn push_dl_status(ui_weak: &slint::Weak<MainWindow>, msg: String) {
 pub fn refresh_tts_ui(ui: &MainWindow) {
     let active_engine = paths::active_tts_engine();
     let installed = active_engine.is_some();
-    let vc_ok = lime_tts::vc_runtime_available();
-    let vc_missing = installed && !vc_ok;
     let pack_count = paths::find_limeword_packs().len();
-    ui.set_tts_vc_missing(vc_missing);
-    ui.set_tts_installed(installed && vc_ok);
-    ui.set_tts_ready((installed && vc_ok) || pack_count > 0);
-    if vc_missing {
-        let msg = if pack_count > 0 {
-            format!("缺少 VC++ 运行库 (x64) · 仅 {pack_count} 个离线词库可用，实时朗读需安装 VC_redist.x64")
-        } else {
-            "缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64".to_string()
-        };
-        ui.set_tts_status(msg.into());
-    } else if let Some(kind) = active_engine {
+    ui.set_tts_vc_missing(false);
+    ui.set_tts_installed(installed);
+    ui.set_tts_ready(installed || pack_count > 0);
+    if let Some(kind) = active_engine {
         let name = match kind {
-            TtsEngineKind::Pocket => "Pocket TTS (~100M 本地 ONNX)",
-            TtsEngineKind::Kokoro => "Kokoro-82M (本地 ONNX)",
+            TtsEngineKind::Phonon => "Phonon 31M (纯 Rust 本地引擎)",
         };
         let msg = if pack_count > 0 {
             format!("{name} + {pack_count} 个离线 .limeword 词库就绪")
@@ -255,23 +234,10 @@ pub fn refresh_tts_ui(ui: &MainWindow) {
     } else if pack_count > 0 {
         ui.set_tts_status(format!("已加载 {pack_count} 个离线 .limeword 词库 (免模型秒播)").into());
     } else {
-        let mut missing = Vec::new();
-        if paths::find_onnxruntime_dylib().is_none() {
-            missing.push("ONNX Runtime");
-        }
-        if paths::find_pocket_bundle_dir().is_none() {
-            missing.push("Pocket TTS 模型");
-        }
-        ui.set_tts_status(
-            format!(
-                "未就绪 · 缺少 {} (或放入 .limeword 词库)",
-                missing.join(" / ")
-            )
-            .into(),
-        );
+        ui.set_tts_status("未就绪 · 缺少 Phonon 31M 模型 (或放入 .limeword 词库)".into());
     }
 
-    let kind = active_engine.unwrap_or(TtsEngineKind::Pocket);
+    let kind = active_engine.unwrap_or(TtsEngineKind::Phonon);
     let voices = preset_voices_for(kind);
     let cur = ui.get_tts_voice().to_string();
     if !voices.iter().any(|v| v.id == cur) {
@@ -286,28 +252,18 @@ fn resolved_voice_id(raw: &str) -> String {
     }
     paths::active_tts_engine()
         .map(default_voice_for)
-        .unwrap_or(POCKET_DEFAULT_VOICE_ID)
+        .unwrap_or(PHONON_DEFAULT_VOICE_ID)
         .to_string()
 }
 
 fn create_export_service(voice_id: &str, speed: f32) -> Result<TtsService, String> {
-    let Some(dylib) = paths::find_onnxruntime_dylib() else {
-        return Err("请先安装 ONNX Runtime 到 tools/tts".into());
+    let Some(phonon_dir) = paths::find_phonon_bundle_dir() else {
+        return Err("请先下载 Phonon 31M 本地带读模型到 models/tts/phonon".into());
     };
-    let pocket_dir = paths::find_pocket_bundle_dir();
-    let model = paths::find_tts_model();
-    let voices = paths::find_tts_voices();
-    if pocket_dir.is_none() && (model.is_none() || voices.is_none()) {
-        return Err("请先下载 Pocket TTS 模型到 models/tts/pocket".into());
-    }
     Ok(TtsService::new(TtsConfig {
-        dylib_path: Some(dylib),
-        pocket_dir,
-        model_path: model,
-        voices_path: voices,
+        phonon_dir: Some(phonon_dir),
         voice_id: voice_id.to_string(),
         speed,
-        threads: 4,
     }))
 }
 
@@ -324,7 +280,7 @@ pub fn build_limeword_pack(
         anyhow::bail!("输入文件中未提取到任何有效英文单词");
     }
 
-    let mut pack = LimeWordPack::new(voice_id, speed, POCKET_SAMPLE_RATE);
+    let mut pack = LimeWordPack::new(voice_id, speed, PHONON_SAMPLE_RATE);
     let total = words.len();
     for (idx, word) in words.iter().enumerate() {
         match svc.synthesize_uncached(word) {
@@ -369,12 +325,11 @@ fn extract_unique_words(input_path: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn voice_label_for(id: &str) -> &'static str {
-    POCKET_PRESET_VOICES
+    PHONON_PRESET_VOICES
         .iter()
-        .chain(PRESET_VOICES.iter())
         .find(|v| v.id == id)
         .map(|v| v.label)
-        .unwrap_or("Alba (自然女声·推荐)")
+        .unwrap_or("Harper (美音女声·推荐)")
 }
 
 /// 统一处理字幕单词点击：开启带读模式时暂停主播放并朗读单词，否则跳转播放位置。
@@ -423,7 +378,7 @@ pub fn wire_tts(ui: &MainWindow, ctrl: &TtsController) {
     let ctrl_voice = ctrl.clone();
     ui.on_cycle_tts_voice(move || {
         let Some(ui) = ui_weak.upgrade() else { return };
-        let kind = paths::active_tts_engine().unwrap_or(TtsEngineKind::Pocket);
+        let kind = paths::active_tts_engine().unwrap_or(TtsEngineKind::Phonon);
         let voices = preset_voices_for(kind);
         let cur = ui.get_tts_voice().to_string();
         let idx = voices
@@ -495,7 +450,7 @@ fn build_limeword_from_list(
     speed: f32,
 ) -> Result<usize, String> {
     let mut svc = create_export_service(voice_id, speed)?;
-    let mut pack = LimeWordPack::new(voice_id, speed, POCKET_SAMPLE_RATE);
+    let mut pack = LimeWordPack::new(voice_id, speed, PHONON_SAMPLE_RATE);
     let total = words.len();
     for (idx, word) in words.iter().enumerate() {
         if let Ok((pcm, _sr)) = svc.synthesize_uncached(word) {
@@ -513,124 +468,94 @@ fn build_limeword_from_list(
     Ok(pack.len())
 }
 
-struct PocketAssetSpec {
+struct TtsAssetSpec {
     rel_path: &'static str,
     label: &'static str,
     expected_bytes: u64,
     urls: &'static [&'static str],
 }
 
-const POCKET_ASSETS: &[PocketAssetSpec] = &[
-    PocketAssetSpec {
-        rel_path: "bundle.json",
-        label: "Pocket 配置",
-        expected_bytes: 24_381,
+const PHONON_ASSETS: &[TtsAssetSpec] = &[
+    TtsAssetSpec {
+        rel_path: "config.json",
+        label: "Phonon 配置",
+        expected_bytes: 4_634,
         urls: &[
-            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/bundle.json",
-            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/bundle.json",
+            "https://hf-mirror.com/gradium/phonon-31m-en/resolve/main/config.json",
+            "https://huggingface.co/gradium/phonon-31m-en/resolve/main/config.json",
         ],
     },
-    PocketAssetSpec {
+    TtsAssetSpec {
         rel_path: "tokenizer.json",
-        label: "Pocket 分词器",
-        expected_bytes: 245_020,
+        label: "Phonon 分词器",
+        expected_bytes: 277_967,
         urls: &[
-            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/tokenizer.json",
-            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/tokenizer.json",
+            "https://hf-mirror.com/gradium/phonon-31m-en/resolve/main/tokenizer.json",
+            "https://huggingface.co/gradium/phonon-31m-en/resolve/main/tokenizer.json",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "text_conditioner.onnx",
-        label: "Text Conditioner",
-        expected_bytes: 16_388_344,
+    TtsAssetSpec {
+        rel_path: "model.q8.gguf",
+        label: "Phonon 31M Q8 权重",
+        expected_bytes: 64_512_352,
         urls: &[
-            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/text_conditioner.onnx",
-            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/text_conditioner.onnx",
+            "https://hf-mirror.com/gradium/phonon-31m-en/resolve/main/model.q8.gguf",
+            "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "flow_lm_main_int8.onnx",
-        label: "Flow LM 主干",
-        expected_bytes: 76_341_079,
+    TtsAssetSpec {
+        rel_path: "default-voice.safetensors",
+        label: "默认音色",
+        expected_bytes: 256_136,
         urls: &[
-            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_main_int8.onnx",
-            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_main_int8.onnx",
+            "https://hf-mirror.com/gradium/phonon-31m-en/resolve/main/default-voice.safetensors",
+            "https://huggingface.co/gradium/phonon-31m-en/resolve/main/default-voice.safetensors",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "flow_lm_flow_int8.onnx",
-        label: "Flow 采样头",
-        expected_bytes: 9_962_530,
+    TtsAssetSpec {
+        rel_path: "voices/harper.safetensors",
+        label: "音色 Harper (美音女)",
+        expected_bytes: 256_136,
         urls: &[
-            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_flow_int8.onnx",
-            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/flow_lm_flow_int8.onnx",
+            "https://hf-mirror.com/gradium/phonon-voices/resolve/main/voices/4SZHfMpw-p46Ywgs.safetensors",
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/4SZHfMpw-p46Ywgs.safetensors",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "mimi_decoder.onnx",
-        label: "Mimi 声码器",
-        expected_bytes: 41_471_926,
+    TtsAssetSpec {
+        rel_path: "voices/miles.safetensors",
+        label: "音色 Miles (美音男)",
+        expected_bytes: 256_136,
         urls: &[
-            "https://hf-mirror.com/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/mimi_decoder.onnx",
-            "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/english_2026-04/mimi_decoder.onnx",
+            "https://hf-mirror.com/gradium/phonon-voices/resolve/main/voices/d9XCyhjo4JhkHF1d.safetensors",
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/d9XCyhjo4JhkHF1d.safetensors",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "voices/alba.safetensors",
-        label: "音色 Alba",
-        expected_bytes: 6_244_152,
+    TtsAssetSpec {
+        rel_path: "voices/maeve.safetensors",
+        label: "音色 Maeve (英音女)",
+        expected_bytes: 256_136,
         urls: &[
-            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/alba.safetensors",
-            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/alba.safetensors",
+            "https://hf-mirror.com/gradium/phonon-voices/resolve/main/voices/6PWnV0Nq4wu7RVBT.safetensors",
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/6PWnV0Nq4wu7RVBT.safetensors",
         ],
     },
-    PocketAssetSpec {
-        rel_path: "voices/cosette.safetensors",
-        label: "音色 Cosette",
-        expected_bytes: 6_244_152,
+    TtsAssetSpec {
+        rel_path: "voices/edwin.safetensors",
+        label: "音色 Edwin (英音男)",
+        expected_bytes: 256_136,
         urls: &[
-            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/cosette.safetensors",
-            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/cosette.safetensors",
-        ],
-    },
-    PocketAssetSpec {
-        rel_path: "voices/marius.safetensors",
-        label: "音色 Marius",
-        expected_bytes: 6_244_152,
-        urls: &[
-            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/marius.safetensors",
-            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/marius.safetensors",
-        ],
-    },
-    PocketAssetSpec {
-        rel_path: "voices/javert.safetensors",
-        label: "音色 Javert",
-        expected_bytes: 6_145_848,
-        urls: &[
-            "https://hf-mirror.com/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/javert.safetensors",
-            "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/main/languages/english_2026-04/embeddings/javert.safetensors",
+            "https://hf-mirror.com/gradium/phonon-voices/resolve/main/voices/zUCxzrOrugTSis03.safetensors",
+            "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/zUCxzrOrugTSis03.safetensors",
         ],
     },
 ];
 
 fn download_all_tts_assets(ui_weak: &slint::Weak<MainWindow>) -> Result<(), String> {
-    let need_ort = paths::find_onnxruntime_dylib().is_none();
-    let total_steps = POCKET_ASSETS.len() + usize::from(need_ort);
-    let mut step = 0usize;
-
-    if need_ort {
-        step += 1;
-        push_dl_status(
-            ui_weak,
-            format!("ONNX Runtime ({step}/{total_steps}): 连接中…"),
-        );
-        download_and_extract_ort(ui_weak)?;
-    }
-
-    let pocket_dir = paths::pocket_models_dir();
-    for spec in POCKET_ASSETS {
-        step += 1;
-        let dest = pocket_dir.join(spec.rel_path);
+    let total_steps = PHONON_ASSETS.len();
+    let phonon_dir = paths::phonon_models_dir();
+    for (idx, spec) in PHONON_ASSETS.iter().enumerate() {
+        let step = idx + 1;
+        let dest = phonon_dir.join(spec.rel_path);
         let min_bytes = crate::download::min_valid_download_bytes(spec.expected_bytes);
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() >= min_bytes) {
             continue;
@@ -691,23 +616,6 @@ pub(crate) fn download_with_mirrors(
         }
     }
     Err(last_err)
-}
-
-pub(crate) fn download_and_extract_ort(ui_weak: &slint::Weak<MainWindow>) -> Result<(), String> {
-    let dir = paths::tts_tools_dir();
-    let archive_path = dir.join("ort.whl");
-    download_with_mirrors(
-        ui_weak,
-        "ONNX Runtime",
-        paths::ORT_ARCHIVE_URLS,
-        &archive_path,
-        paths::ORT_ARCHIVE_BYTES,
-    )?;
-    push_dl_status(ui_weak, "正在解压 ONNX Runtime…".into());
-    let dest = dir.join(paths::ORT_DYLIB_NAME);
-    let res = extract_ort_dylib(&archive_path, &dest);
-    let _ = std::fs::remove_file(&archive_path);
-    res
 }
 
 pub(crate) fn extract_ort_dylib(archive: &Path, dest: &Path) -> Result<(), String> {

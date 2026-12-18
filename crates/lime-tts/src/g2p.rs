@@ -45,7 +45,7 @@ pub fn is_speakable_text(raw: &str) -> bool {
     raw.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
-/// 将长段英文文本按句末标点切分为适合 Kokoro 单次合成的句子列表。
+/// 将长段英文文本按句末标点切分为适合本地 TTS 单次合成的句子列表。
 ///
 /// - 自动折叠段内硬换行并保留段落边界；
 /// - 跳过小数点与常见英文缩写（如 `Mr.`、`Dr.`、`e.g.`、`U.S.`）；
@@ -208,7 +208,7 @@ fn find_clause_split_byte(text: &str, max_chars: usize) -> usize {
     limit_byte
 }
 
-/// 将任意英文单词或短句转为 Kokoro Misaki IPA 音素字符串。
+/// 将任意英文单词或短句转为 Misaki IPA 音素字符串。
 pub fn text_to_ipa(text: &str) -> String {
     let mut out = String::new();
     let mut word_buf = String::new();

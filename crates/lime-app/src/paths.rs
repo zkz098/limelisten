@@ -373,10 +373,10 @@ pub fn whisper_build_installed(id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 本地 TTS（Kokoro-82M + ONNX Runtime）：绿色便携路径与一键下载配置
+// 本地 TTS（Phonon 31M 纯 Rust）与 OCR（ONNX Runtime）：绿色便携路径与一键下载配置
 // ---------------------------------------------------------------------------
 
-/// TTS 运行时动态库目录：`<产品根>/tools/tts`
+/// 运行时动态库目录（供 OCR ONNX Runtime 使用）：`<产品根>/tools/tts`
 pub fn tts_tools_dir() -> PathBuf {
     let d = product_root().join("tools").join("tts");
     let _ = std::fs::create_dir_all(&d);
@@ -395,8 +395,6 @@ pub const ORT_DYLIB_NAME: &str = "onnxruntime.dll";
 #[cfg(not(windows))]
 pub const ORT_DYLIB_NAME: &str = "libonnxruntime.so";
 
-pub const KOKORO_MODEL_FILENAME: &str = "kokoro-v1.0.int8.onnx";
-pub const KOKORO_VOICES_FILENAME: &str = "voices-v1.0.bin";
 pub const OCR_DET_FILENAME: &str = "ch_PP-OCRv4_det_infer.onnx";
 pub const OCR_REC_FILENAME: &str = "ch_PP-OCRv4_rec_infer.onnx";
 
@@ -491,55 +489,23 @@ pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
     candidates(&rel).into_iter().find(|c| c.is_file())
 }
 
-pub fn find_tts_model() -> Option<PathBuf> {
-    for name in [
-        KOKORO_MODEL_FILENAME,
-        "kokoro-v1.0.onnx",
-        "model_quantized.onnx",
-    ] {
-        let rel = format!("models/tts/{name}");
-        for c in candidates(&rel) {
-            if c.is_file() {
-                return Some(c);
-            }
-        }
-    }
-    None
-}
-
-pub fn find_tts_voices() -> Option<PathBuf> {
-    for name in [KOKORO_VOICES_FILENAME, "af_heart.bin"] {
-        let rel = format!("models/tts/{name}");
-        for c in candidates(&rel) {
-            if c.is_file() {
-                return Some(c);
-            }
-        }
-    }
-    None
-}
-
-/// Pocket TTS 英文模型包目录：`<产品根>/models/tts/pocket`
-pub fn pocket_models_dir() -> PathBuf {
-    let d = product_root().join("models").join("tts").join("pocket");
+/// Phonon 31M 英文模型包目录：`<产品根>/models/tts/phonon`
+pub fn phonon_models_dir() -> PathBuf {
+    let d = product_root().join("models").join("tts").join("phonon");
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
-pub fn is_valid_pocket_bundle(dir: &Path) -> bool {
+pub fn is_valid_phonon_bundle(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let has_meta = dir.join("bundle.json").is_file() && dir.join("tokenizer.json").is_file();
-    let has_text = dir.join("text_conditioner.onnx").is_file()
-        || dir.join("text_conditioner_int8.onnx").is_file();
-    let has_main =
-        dir.join("flow_lm_main_int8.onnx").is_file() || dir.join("flow_lm_main.onnx").is_file();
-    let has_flow =
-        dir.join("flow_lm_flow_int8.onnx").is_file() || dir.join("flow_lm_flow.onnx").is_file();
-    let has_dec =
-        dir.join("mimi_decoder.onnx").is_file() || dir.join("mimi_decoder_int8.onnx").is_file();
-    let has_voice = std::fs::read_dir(dir.join("voices"))
+    let has_meta = dir.join("config.json").is_file() && dir.join("tokenizer.json").is_file();
+    let has_weights = dir.join("model.q8.gguf").is_file()
+        || dir.join("model.q4k.gguf").is_file()
+        || dir.join("model.safetensors").is_file();
+    let has_default_voice = dir.join("default-voice.safetensors").is_file();
+    let has_named_voice = std::fs::read_dir(dir.join("voices"))
         .ok()
         .into_iter()
         .flatten()
@@ -551,35 +517,25 @@ pub fn is_valid_pocket_bundle(dir: &Path) -> bool {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
         });
-    has_meta && has_text && has_main && has_flow && has_dec && has_voice
+    has_meta && has_weights && (has_default_voice || has_named_voice)
 }
 
-pub fn find_pocket_bundle_dir() -> Option<PathBuf> {
-    candidates("models/tts/pocket")
+pub fn find_phonon_bundle_dir() -> Option<PathBuf> {
+    candidates("models/tts/phonon")
         .into_iter()
-        .find(|dir| is_valid_pocket_bundle(dir))
+        .find(|dir| is_valid_phonon_bundle(dir))
 }
 
-pub fn pocket_installed() -> bool {
-    find_onnxruntime_dylib().is_some() && find_pocket_bundle_dir().is_some()
-}
-
-pub fn kokoro_installed() -> bool {
-    find_onnxruntime_dylib().is_some() && find_tts_model().is_some() && find_tts_voices().is_some()
+pub fn phonon_installed() -> bool {
+    find_phonon_bundle_dir().is_some()
 }
 
 pub fn tts_installed() -> bool {
-    pocket_installed() || kokoro_installed()
+    phonon_installed()
 }
 
 pub fn active_tts_engine() -> Option<lime_tts::TtsEngineKind> {
-    if pocket_installed() {
-        Some(lime_tts::TtsEngineKind::Pocket)
-    } else if kokoro_installed() {
-        Some(lime_tts::TtsEngineKind::Kokoro)
-    } else {
-        None
-    }
+    phonon_installed().then_some(lime_tts::TtsEngineKind::Phonon)
 }
 
 /// 扫描 `models/tts/` 下的所有 `.limeword` 预推理词库包。
@@ -741,6 +697,28 @@ mod tests {
         assert!(meta.primary_url.ends_with("ggml-large-v3-turbo-q5_0.bin"));
         assert!(meta.fallback_url.ends_with("ggml-large-v3-turbo-q5_0.bin"));
         assert_eq!(meta.size_bytes, 574_041_195);
+    }
+
+    #[test]
+    fn phonon_bundle_validation_checks_required_files() {
+        let dir = std::env::temp_dir().join(format!("lime_phonon_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("voices")).unwrap();
+        assert!(!is_valid_phonon_bundle(&dir));
+
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(dir.join("model.q8.gguf"), b"gguf").unwrap();
+        assert!(!is_valid_phonon_bundle(&dir));
+
+        std::fs::write(dir.join("voices/harper.safetensors"), b"st").unwrap();
+        assert!(is_valid_phonon_bundle(&dir));
+
+        let _ = std::fs::remove_file(dir.join("voices/harper.safetensors"));
+        std::fs::write(dir.join("default-voice.safetensors"), b"st").unwrap();
+        assert!(is_valid_phonon_bundle(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
