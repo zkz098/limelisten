@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "lime-analyze"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hound",
  "lime-core",
@@ -3239,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "lime-app"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3266,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "lime-asr"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "lime-analyze",
  "lime-core",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "lime-audio"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "lime-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "quick-xml 0.42.0",
@@ -3304,14 +3304,14 @@ dependencies = [
 
 [[package]]
 name = "lime-dict"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "rust-zstd",
 ]
 
 [[package]]
 name = "lime-store"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "lime-core",
  "redb",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "lime-tts"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "lime-core",
  "proptest",
