@@ -537,7 +537,11 @@ pub fn match_audios_to_papers(audio_names: &[&str], paper_keys: &[&str]) -> Vec<
             }
         }
     }
-    edges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    edges.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut audio_used = vec![false; n_audio];
     let mut paper_owner: Vec<Option<usize>> = vec![None; n_paper];

@@ -13,13 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 lime-core = { path = "../lime-core" }
+lime-dict = { path = "../lime-dict" }
 lime-audio = { path = "../lime-audio" }
 lime-analyze = { path = "../lime-analyze" }
 lime-asr = { path = "../lime-asr" }
 lime-store = { path = "../lime-store" }
 lime-tts = { path = "../lime-tts" }
 zip.workspace = true
-zstd.workspace = true
+rust-zstd.workspace = true
 rten.workspace = true
 image.workspace = true
 slint.workspace = true

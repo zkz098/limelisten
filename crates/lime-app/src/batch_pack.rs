@@ -1,6 +1,7 @@
 //! GUI 批量配对向导：导入音频文件夹 + 扫描版多套试卷 PDF → 自动/人工配对 → 导出多轨合集 `.limepack`。
 
 use crate::{cli, pack_io, pdf_import, tianjin_merge, BatchPairRow, BatchPaperOption, MainWindow};
+use crossbeam_channel::Sender;
 use lime_audio::AudioInfo;
 use lime_core::exercise_ocr::{
     match_audios_to_papers, natural_cmp, MatchConfidence, PdfPaperEntry,
@@ -10,7 +11,6 @@ use lime_core::{
     PackAudioSource, PackTrackInput, Sentence,
 };
 use lime_store::Store;
-use crossbeam_channel::Sender;
 use slint::{ModelRc, VecModel};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -1017,8 +1017,8 @@ fn preload_track_data(
     audio: &BatchAudioItem,
     store: &Store,
 ) -> (Vec<Chapter>, Vec<Sentence>, Vec<MaterialExercise>) {
-    let disk_limed = find_matching_limed(&audio.path, audio.info.duration_ms, Some(audio.size))
-        .map(|(_, l)| l);
+    let disk_limed =
+        find_matching_limed(&audio.path, audio.info.duration_ms, Some(audio.size)).map(|(_, l)| l);
     let mut chapters = disk_limed
         .as_ref()
         .map(|l| l.chapters.clone())
@@ -1089,7 +1089,11 @@ fn run_export_pipeline(
         };
         on_progress(
             ratio.clamp(0.02, 0.40),
-            &format!("阶段 1/3 · OCR 识别试卷 ({}/{})", idx + 1, unique_papers.len()),
+            &format!(
+                "阶段 1/3 · OCR 识别试卷 ({}/{})",
+                idx + 1,
+                unique_papers.len()
+            ),
             &format!("正在识别「{}」…", entry.title),
         );
 
@@ -1102,7 +1106,10 @@ fn run_export_pipeline(
                 ocr_texts.insert(paper_idx, text);
             }
             Err(e) => {
-                warnings.push(format!("试卷「{}」OCR 失败（已跳过绑定）：{e}", entry.title));
+                warnings.push(format!(
+                    "试卷「{}」OCR 失败（已跳过绑定）：{e}",
+                    entry.title
+                ));
             }
         }
     }
@@ -1174,7 +1181,10 @@ fn run_export_pipeline(
                             if cancel.load(Ordering::Relaxed) {
                                 return Err("导出已取消".into());
                             }
-                            warnings.push(format!("「{}」ASR 转写失败（已保留无字幕轨）：{e}", job.title));
+                            warnings.push(format!(
+                                "「{}」ASR 转写失败（已保留无字幕轨）：{e}",
+                                job.title
+                            ));
                         }
                     }
                 }
@@ -1245,7 +1255,11 @@ fn run_export_pipeline(
     on_progress(
         0.88,
         "阶段 3/3 · 打包写入 .limepack",
-        &format!("正在将 {} 条音轨写入 {}…", built_tracks.len(), out_path.display()),
+        &format!(
+            "正在将 {} 条音轨写入 {}…",
+            built_tracks.len(),
+            out_path.display()
+        ),
     );
 
     let track_inputs: Vec<PackTrackInput<'_>> = built_tracks

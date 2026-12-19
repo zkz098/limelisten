@@ -9,7 +9,10 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-zstd.workspace = true
+rust-zstd.workspace = true
 regex.workspace = true
 quick-xml.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

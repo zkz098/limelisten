@@ -273,7 +273,8 @@ mod tests {
     fn probe_and_decode_multi_track_limepack_by_virtual_path() {
         use lime_core::{format_pack_track_path, PackAudioSource, PackTrackInput};
 
-        let dir = std::env::temp_dir().join(format!("lime_pack_multi_audio_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("lime_pack_multi_audio_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

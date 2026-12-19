@@ -1,0 +1,274 @@
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import { Theme, Ri } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+
+export component DictPopup inherits Rectangle {
+    in property <bool> show: false;
+    in-out property <string> query: "";
+    in property <bool> found: false;
+    in property <string> word: "";
+    in property <string> phonetic: "";
+    in property <string> lemma-hint: "";
+    in property <string> translation: "";
+    in property <string> definition: "";
+    in property <string> exchange: "";
+    in property <[string]> badges: [];
+    in property <[string]> suggestions: [];
+    in property <bool> tts-ready: false;
+
+    callback close();
+    callback search(string);
+    callback speak(string);
+
+    width: 100%;
+    height: 100%;
+    visible: root.show || self.opacity > 0.01;
+    opacity: root.show ? 1.0 : 0.0;
+    background: Theme.bg-overlay;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    TouchArea { enabled: root.show; clicked => { root.close(); } }
+
+    modal-box := Rectangle {
+        width: min(560px, parent.width - 32px);
+        height: min(max(360px, modal-content.preferred-height), parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: max(16px, (parent.height - self.height) / 2) + (root.show ? 0px : 14px);
+        animate y { duration: 180ms; easing: ease-out; }
+        background: Theme.bg-card;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+        clip: true;
+
+        TouchArea { enabled: root.show; }
+
+        ScrollView {
+            width: 100%;
+            height: 100%;
+            modal-content := VerticalLayout {
+                width: modal-box.width;
+                padding: 20px;
+                spacing: 14px;
+
+                // 顶部标题栏
+                HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+                    RiIcon {
+                        icon: Ri.file-sub;
+                        icon-size: 18px;
+                        icon-color: Theme.primary;
+                    }
+                    Text {
+                        text: "内置离线词典";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: Theme.text-title;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    RiButton {
+                        icon: Ri.close;
+                        btn-height: 28px;
+                        clicked => { root.close(); }
+                    }
+                }
+
+                // 查词输入框
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.query;
+                        placeholder-text: "输入英文单词，按 Enter 查询…";
+                        accepted(t) => { root.search(t); }
+                    }
+                    RiButton {
+                        text: "查询";
+                        primary: true;
+                        btn-height: 32px;
+                        clicked => { root.search(root.query); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-light; }
+
+                // 命中词条内容
+                if root.found : VerticalLayout {
+                    spacing: 12px;
+
+                    // 词头 + 音标 + 朗读按钮
+                    HorizontalLayout {
+                        spacing: 10px;
+                        cross-axis-alignment: center;
+                        Text {
+                            text: root.word;
+                            font-size: 24px;
+                            font-weight: 800;
+                            color: Theme.text-title;
+                            vertical-alignment: center;
+                        }
+                        if root.phonetic != "" : Text {
+                            text: "/" + root.phonetic + "/";
+                            font-size: 14px;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        RiButton {
+                            icon: Ri.volume;
+                            text: root.tts-ready ? "朗读" : "下载带读";
+                            btn-height: 28px;
+                            clicked => { root.speak(root.word); }
+                        }
+                    }
+
+                    // 词形还原提示
+                    if root.lemma-hint != "" : Rectangle {
+                        border-radius: 8px;
+                        background: Theme.info-soft;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            Text {
+                                text: root.lemma-hint;
+                                font-size: 12px;
+                                color: Theme.info-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 考纲/词频徽章
+                    if root.badges.length > 0 : HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for b in root.badges : Rectangle {
+                            height: 22px;
+                            border-radius: 6px;
+                            background: Theme.primary-soft;
+                            border-width: 1px;
+                            border-color: Theme.primary-border;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                alignment: center;
+                                Text {
+                                    text: b;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    color: Theme.primary-text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // 中文释义
+                    Rectangle {
+                        border-radius: 10px;
+                        background: Theme.bg-subtle;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "中文释义";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: Theme.text-muted;
+                            }
+                            Text {
+                                text: root.translation;
+                                font-size: 14px;
+                                color: Theme.text-main;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 英文释义（可选）
+                    if root.definition != "" : Rectangle {
+                        border-radius: 10px;
+                        background: Theme.bg-card;
+                        border-width: 1px;
+                        border-color: Theme.border-light;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "英英释义";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: Theme.text-muted;
+                            }
+                            Text {
+                                text: root.definition;
+                                font-size: 13px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 词形变化
+                    if root.exchange != "" : Text {
+                        text: root.exchange;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 未命中 / 初始空态
+                if !root.found : VerticalLayout {
+                    spacing: 10px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    Text {
+                        text: root.query == "" ? "在上方输入单词，或在字幕中右键任意单词即可离线查词" : "未在内置核心词库中找到 \"" + root.query + "\"";
+                        font-size: 13px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 前缀联想词
+                if root.suggestions.length > 0 : VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "相近词条";
+                        font-size: 11px;
+                        font-weight: 700;
+                        color: Theme.text-muted;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for s in root.suggestions : RiButton {
+                            text: s;
+                            btn-height: 26px;
+                            clicked => {
+                                root.query = s;
+                                root.search(s);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-light; }
+
+                Text {
+                    text: "提示：左键字幕词跳转播放，右键字幕词查释义 · 内置 ECDICT 核心词库 (MIT)";
+                    font-size: 11px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

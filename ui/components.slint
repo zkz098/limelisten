@@ -197,6 +197,7 @@ export component SubtitleStage inherits Rectangle {
     in property <int> active-word: -1;
     in property <bool> show-transcript: true;
     callback click-word(int);
+    callback lookup-word(int);
     callback toggle-transcript();
 
     background: Theme.bg-card;
@@ -265,6 +266,11 @@ export component SubtitleStage inherits Rectangle {
                         word-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.click-word(w.idx); }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    root.lookup-word(w.idx);
+                                }
+                            }
                         }
                     }
                 }

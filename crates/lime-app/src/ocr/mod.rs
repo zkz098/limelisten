@@ -448,11 +448,8 @@ impl OcrEngine {
         let vocab = Arc::new(load_vocab_from_model(&rec)?);
         let det = Arc::new(det);
         let rec = Arc::new(rec);
-        let primary = OcrWorker::from_shared(
-            Arc::clone(&det),
-            Arc::clone(&rec),
-            ocr_intra_threads(),
-        );
+        let primary =
+            OcrWorker::from_shared(Arc::clone(&det), Arc::clone(&rec), ocr_intra_threads());
         Ok(Self {
             det,
             rec,

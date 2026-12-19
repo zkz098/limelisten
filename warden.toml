@@ -9,6 +9,7 @@ roots = [
     "crates/lime-asr/src",
     "crates/lime-audio/src",
     "crates/lime-core/src",
+    "crates/lime-dict/src",
     "crates/lime-store/src",
     "crates/lime-tts/src",
     "xtask/src",
@@ -27,7 +28,7 @@ allow = []
 
 [[dag.workspace.layers]]
 name = "engine"
-crates = ["lime-analyze", "lime-audio", "lime-store", "lime-tts"]
+crates = ["lime-analyze", "lime-audio", "lime-dict", "lime-store", "lime-tts"]
 allow = ["domain"]
 
 [[dag.workspace.layers]]

@@ -28,6 +28,11 @@ pub const MANIFEST_ENTRY: &str = "manifest.json";
 pub const LIMED_ENTRY: &str = "data/track.limed";
 pub const LIMEWORD_ENTRY: &str = "optional/words.limeword";
 
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LIMED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LIMEWORD_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_AUDIO_ENTRY_BYTES: usize = 512 * 1024 * 1024;
+
 /// 多轨课程包中的单条「音频 + 题目/章节/字幕」组合元信息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackTrackMeta {
@@ -533,11 +538,7 @@ impl LimePack {
         let mut entry = archive
             .by_name(entry_name)
             .map_err(|e| Error::Pack(format!("课包缺少音频条目 {entry_name}: {e}")))?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| Error::Io(format!("读取课包音频失败: {e}")))?;
-        Ok(buf)
+        read_zip_entry_bounded(&mut entry, MAX_AUDIO_ENTRY_BYTES, "课包音频")
     }
 
     /// 读取可选内嵌的 `.limeword` 词库原始字节。
@@ -551,10 +552,7 @@ impl LimePack {
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(e) => return Err(Error::Pack(format!("读取内嵌词库失败: {e}"))),
         };
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| Error::Io(format!("读取内嵌词库字节失败: {e}")))?;
+        let buf = read_zip_entry_bounded(&mut entry, MAX_LIMEWORD_ENTRY_BYTES, "内嵌词库")?;
         Ok(Some(buf))
     }
 }
@@ -692,20 +690,16 @@ fn write_multi_pack(
     write_manifest(&mut writer, manifest)?;
 
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    for ((track, item), src) in manifest
-        .tracks
-        .iter()
-        .zip(items.iter())
-        .zip(sources.iter())
-    {
+    for ((track, item), src) in manifest.tracks.iter().zip(items.iter()).zip(sources.iter()) {
         write_limed_entry(&mut writer, &track.limed_entry, item.limed)?;
         writer
             .start_file(&track.audio_entry, stored)
             .map_err(|e| Error::Pack(format!("写入音频条目头失败 {}: {e}", track.audio_entry)))?;
         match &src.kind {
             ResolvedAudioKind::File(audio_path) => {
-                let mut audio_file = File::open(audio_path)
-                    .map_err(|e| Error::Io(format!("打开音频失败 {}: {e}", audio_path.display())))?;
+                let mut audio_file = File::open(audio_path).map_err(|e| {
+                    Error::Io(format!("打开音频失败 {}: {e}", audio_path.display()))
+                })?;
                 std::io::copy(&mut audio_file, &mut writer)
                     .map_err(|e| Error::Io(format!("写入音频流失败: {e}")))?;
             }
@@ -716,8 +710,8 @@ fn write_multi_pack(
                 let pf = File::open(pack_path).map_err(|e| {
                     Error::Io(format!("打开源课包失败 {}: {e}", pack_path.display()))
                 })?;
-                let mut src_archive = ZipArchive::new(pf)
-                    .map_err(|e| Error::Pack(format!("解析源课包失败: {e}")))?;
+                let mut src_archive =
+                    ZipArchive::new(pf).map_err(|e| Error::Pack(format!("解析源课包失败: {e}")))?;
                 let mut entry = src_archive
                     .by_name(entry_name)
                     .map_err(|e| Error::Pack(format!("源课包缺少音频条目 {entry_name}: {e}")))?;
@@ -772,9 +766,9 @@ fn write_updated_pack(
                 .map_err(|e| Error::Io(format!("拷贝 limed 流失败: {e}")))?;
         }
 
-        let mut audio_entry = archive.by_name(&track.audio_entry).map_err(|e| {
-            Error::Pack(format!("源课包缺少音频条目 {}: {e}", track.audio_entry))
-        })?;
+        let mut audio_entry = archive
+            .by_name(&track.audio_entry)
+            .map_err(|e| Error::Pack(format!("源课包缺少音频条目 {}: {e}", track.audio_entry)))?;
         writer
             .start_file(&track.audio_entry, stored)
             .map_err(|e| Error::Pack(format!("写入音频条目头失败: {e}")))?;
@@ -825,14 +819,31 @@ fn write_limed_entry(
     Ok(())
 }
 
+fn read_zip_entry_bounded(
+    entry: &mut zip::read::ZipFile<'_, File>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let cap = entry.size().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(cap);
+    entry
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Io(format!("读取 {label} 失败: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(Error::Pack(format!(
+            "{label} 体积超出上限（{} MiB）",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
+}
+
 fn read_manifest_from_archive(archive: &mut ZipArchive<File>) -> Result<PackManifest> {
     let mut entry = archive
         .by_name(MANIFEST_ENTRY)
         .map_err(|e| Error::Pack(format!("课包缺少 {MANIFEST_ENTRY}: {e}")))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut bytes)
-        .map_err(|e| Error::Io(format!("读取 {MANIFEST_ENTRY} 失败: {e}")))?;
+    let bytes = read_zip_entry_bounded(&mut entry, MAX_MANIFEST_BYTES, MANIFEST_ENTRY)?;
     let manifest: PackManifest = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Pack(format!("解析 {MANIFEST_ENTRY} 失败: {e}")))?;
     if manifest.schema_version < PACK_SCHEMA_VERSION_V1
@@ -850,10 +861,7 @@ fn read_limed_from_archive(archive: &mut ZipArchive<File>, entry_name: &str) -> 
     let mut entry = archive
         .by_name(entry_name)
         .map_err(|e| Error::Pack(format!("课包缺少 {entry_name}: {e}")))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut bytes)
-        .map_err(|e| Error::Io(format!("读取 {entry_name} 失败: {e}")))?;
+    let bytes = read_zip_entry_bounded(&mut entry, MAX_LIMED_ENTRY_BYTES, entry_name)?;
     LimedFile::decode(&bytes)
 }
 
@@ -1137,7 +1145,10 @@ mod tests {
         // 验证两轨都能独立零拷贝切片读取，且各自题目完全隔离
         let t1 = LimePack::inspect_track(&pack_path, Some("01")).unwrap();
         let t2 = LimePack::inspect_track(&pack_path, Some("02")).unwrap();
-        assert_eq!(t1.limed.exercises[0].questions[0].stem, "Where is the speaker?");
+        assert_eq!(
+            t1.limed.exercises[0].questions[0].stem,
+            "Where is the speaker?"
+        );
         assert_eq!(
             t2.limed.exercises[0].questions[0].stem,
             "What does the woman want?"

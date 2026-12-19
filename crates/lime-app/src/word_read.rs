@@ -212,7 +212,8 @@ fn read_config_from_ui(ui: &MainWindow) -> WordReadConfig {
 
 fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
     let raw = ui.get_wr_input_text();
-    let parsed = if ui.get_wr_sentence_mode() {
+    let sentence_mode = ui.get_wr_sentence_mode();
+    let parsed = if sentence_mode {
         parse_sentence_list(&raw)
     } else {
         parse_word_list(&raw)
@@ -220,10 +221,17 @@ fn sync_parsed_entries(ui: &MainWindow) -> Vec<String> {
     let rows: Vec<WordListEntry> = parsed
         .iter()
         .enumerate()
-        .map(|(i, p)| WordListEntry {
-            idx: i as i32,
-            word: p.word.clone().into(),
-            note: p.note.clone().into(),
+        .map(|(i, p)| {
+            let note = if !sentence_mode && p.note.is_empty() {
+                lime_dict::brief_note(&p.word).unwrap_or_default()
+            } else {
+                p.note.clone()
+            };
+            WordListEntry {
+                idx: i as i32,
+                word: p.word.clone().into(),
+                note: note.into(),
+            }
         })
         .collect();
     ui.set_wr_entries(ModelRc::new(VecModel::from(rows)));

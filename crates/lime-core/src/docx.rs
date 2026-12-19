@@ -30,7 +30,7 @@ pub enum DocxError {
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, DocxError> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| DocxError::Zip(e.to_string()))?;
-    let mut document = match archive.by_name(DOCUMENT_XML) {
+    let document = match archive.by_name(DOCUMENT_XML) {
         Ok(file) => file,
         Err(zip::result::ZipError::FileNotFound) => return Err(DocxError::MissingDocument),
         Err(e) => return Err(DocxError::Zip(e.to_string())),
@@ -41,8 +41,12 @@ pub fn extract_docx_text(bytes: &[u8]) -> Result<String, DocxError> {
 
     let mut xml = String::new();
     document
+        .take(MAX_DOCUMENT_XML_BYTES + 1)
         .read_to_string(&mut xml)
         .map_err(|e| DocxError::Io(e.to_string()))?;
+    if xml.len() as u64 > MAX_DOCUMENT_XML_BYTES {
+        return Err(DocxError::TooLarge);
+    }
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(&xml);
 
     let text = parse_document_xml(xml)?;

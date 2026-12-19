@@ -175,7 +175,7 @@ fn worker_loop_exits_when_stream_fails_with_full_queue() {
     });
 
     std::thread::sleep(Duration::from_millis(80));
-    shared.stream_failed.store(true, Relaxed);
+    shared.stream_failed.store(true, Release);
 
     let t0 = std::time::Instant::now();
     while !worker.is_finished() && t0.elapsed() < Duration::from_secs(2) {

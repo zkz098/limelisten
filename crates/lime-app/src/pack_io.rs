@@ -313,7 +313,8 @@ pub fn export_multi_pack(
             };
             for tr in tracks {
                 let virtual_path = format_pack_track_path(&base_path, &tr.id);
-                let limed = load_limed_from_store_or_pack(&virtual_path, &base_path, &tr.id, store)?;
+                let limed =
+                    load_limed_from_store_or_pack(&virtual_path, &base_path, &tr.id, store)?;
                 owned.push(OwnedTrack {
                     title: Some(tr.title),
                     pack_path: base_path.clone(),
@@ -573,10 +574,7 @@ pub fn cmd_show_pack(pack_file: &str) -> Result<()> {
     for t in &tracks {
         let inspected = LimePack::inspect_track(path, Some(&t.id))?;
         let l = &inspected.limed;
-        println!(
-            "\n  ── 轨 [{}] {} ──",
-            t.id, t.title
-        );
+        println!("\n  ── 轨 [{}] {} ──", t.id, t.title);
         println!(
             "    音频条目: {} ({:.2} MB, 偏移 {}, {})",
             inspected.audio.entry_name,

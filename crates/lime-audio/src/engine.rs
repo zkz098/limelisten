@@ -22,7 +22,10 @@ use helpers::{
     SendOutcome, TriggerAction,
 };
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,7 +100,7 @@ impl Shared {
         self.finished.load(Relaxed)
     }
     pub fn stream_failed(&self) -> bool {
-        self.stream_failed.load(Relaxed)
+        self.stream_failed.load(Acquire)
     }
 }
 
@@ -245,7 +248,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.quit.store(true, Relaxed);
+        self.shared.quit.store(true, Release);
         let _ = self.cmd.send(Cmd::Quit);
     }
 }
@@ -329,7 +332,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                let gen = sh.gen.load(Relaxed);
+                let gen = sh.gen.load(Acquire);
                 if gen != local_gen {
                     // 丢弃全部已排队数据（跳转/暂停/循环时用），并把缓冲返还复用
                     while let Ok((_, v)) = rx.try_recv() {
@@ -338,7 +341,7 @@ where
                     recycle(&recycle_tx, std::mem::take(&mut cur));
                     cur_pos = 0;
                     local_gen = gen;
-                    sh.ack_gen.store(gen, Relaxed);
+                    sh.ack_gen.store(gen, Release);
                 }
                 let mut i = 0usize;
                 while i < data.len() {
@@ -375,7 +378,7 @@ where
                 }
             },
             move |e| {
-                sh_err.stream_failed.store(true, Relaxed);
+                sh_err.stream_failed.store(true, Release);
                 eprintln!("[lime-audio] stream error: {e}");
             },
             None,
@@ -477,7 +480,7 @@ fn worker_loop(
                     shared.playing.store(false, Relaxed);
                     resume_at = Some(audible);
                     gen += 1;
-                    shared.gen.store(gen, Relaxed);
+                    shared.gen.store(gen, Release);
                 }
                 Cmd::Seek(ms) => {
                     pending_seek = Some(ms);
@@ -488,7 +491,7 @@ fn worker_loop(
                         shared.pos_ms.store(clamp_target(ms, shared), Relaxed);
                     }
                     gen += 1;
-                    shared.gen.store(gen, Relaxed);
+                    shared.gen.store(gen, Release);
                 }
                 Cmd::SetSpeed(s) => {
                     let old_speed = stretch.speed();
@@ -499,7 +502,7 @@ fn worker_loop(
                         pending_seek = Some(audible);
                         draining_eof = false;
                         gen += 1;
-                        shared.gen.store(gen, Relaxed);
+                        shared.gen.store(gen, Release);
                     }
                 }
                 Cmd::Loop { a_ms, b_ms, count } => {
@@ -520,8 +523,8 @@ fn worker_loop(
         }
 
         // ---- 等待队列被回调清空（跳转生效的同步点）----
-        if gen != shared.ack_gen.load(Relaxed) {
-            if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
+        if gen != shared.ack_gen.load(Acquire) {
+            if shared.stream_failed.load(Acquire) || shared.quit.load(Acquire) {
                 shared.playing.store(false, Relaxed);
                 return Ok(());
             }
@@ -564,14 +567,14 @@ fn worker_loop(
                     pending_seek = Some(la);
                     draining_eof = false;
                     gen += 1;
-                    shared.gen.store(gen, Relaxed);
+                    shared.gen.store(gen, Release);
                 }
                 DrainStep::StopAt(stop_at) => {
                     playing = false;
                     draining_eof = false;
                     resume_at = Some(stop_at);
                     gen += 1;
-                    shared.gen.store(gen, Relaxed);
+                    shared.gen.store(gen, Release);
                 }
             }
             continue;
@@ -675,14 +678,14 @@ fn worker_loop(
             TriggerAction::LoopTo(la) => {
                 pending_seek = Some(la);
                 gen += 1;
-                shared.gen.store(gen, Relaxed);
+                shared.gen.store(gen, Release);
                 continue;
             }
             TriggerAction::StopAt(stop_at) => {
                 playing = false;
                 resume_at = Some(stop_at);
                 gen += 1;
-                shared.gen.store(gen, Relaxed);
+                shared.gen.store(gen, Release);
                 continue;
             }
             TriggerAction::None => {}

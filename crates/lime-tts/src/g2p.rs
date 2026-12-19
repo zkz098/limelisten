@@ -13,9 +13,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
     static DICT: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     DICT.get_or_init(|| {
         let mut decoded = String::new();
-        if let Ok(mut decoder) = zstd::stream::read::Decoder::new(CMUDICT_ZST) {
-            let _ = decoder.read_to_string(&mut decoded);
-        }
+        let mut decoder = rust_zstd::DecompressReader::new(CMUDICT_ZST);
+        let _ = decoder.read_to_string(&mut decoded);
         // 单块静态缓冲 + 切片索引，避免 ~25.2 万次小 String 堆分配
         let text: &'static str = Box::leak(decoded.into_boxed_str());
         let mut map = HashMap::with_capacity(130_000);
@@ -314,13 +313,20 @@ fn fallback_word_to_ipa(word: &str) -> String {
     let mut out = String::new();
 
     while i < bytes.len() {
-        let rest = &word[i..];
+        let Some(rest) = word.get(i..) else {
+            break;
+        };
         if let Some((step, ipa)) = match_digraph(rest, i, bytes.len()) {
             out.push_str(ipa);
             i += step;
             continue;
         }
         let ch = bytes[i] as char;
+        if !ch.is_ascii() {
+            let utf8_ch = rest.chars().next().unwrap();
+            i += utf8_ch.len_utf8();
+            continue;
+        }
         let ipa = match ch {
             'a' => "æ",
             'b' => "b",

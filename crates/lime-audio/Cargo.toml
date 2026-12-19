@@ -12,3 +12,6 @@ cpal.workspace = true
 signalsmith-stretch.workspace = true
 crossbeam-channel.workspace = true
 hound.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -232,7 +232,7 @@ fn pick_parent_material(chapters: &[Chapter], qi: usize, mats: &[usize]) -> Opti
         return None;
     }
     let q = &chapters[qi];
-    let q_end = q.end_ms.max(q.start_ms + 1);
+    let q_end = q.end_ms.max(q.start_ms.saturating_add(1));
     let overlaps = |m: usize| {
         let p = &chapters[m];
         p.start_ms < q_end && p.end_ms > q.start_ms

@@ -1373,6 +1373,15 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
         });
     }
     {
+        let state = state.clone();
+        crate::dict::wire_dict(&ui, &tts_ctrl, move |idx| {
+            let st = state.borrow();
+            st.current_words
+                .get(idx.max(0) as usize)
+                .map(|w| w.text.clone())
+        });
+    }
+    {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         let tts_ctrl = tts_ctrl.clone();
@@ -2182,10 +2191,11 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
                                             let st_ref = store.borrow();
                                             for f in &files {
                                                 if let Some(title) = f.title.as_deref() {
-                                                    if let Ok(Some(m)) = st_ref
-                                                        .get_media_by_path(&f.path.to_string_lossy())
-                                                    {
-                                                        let _ = st_ref.set_media_title(m.id, Some(title));
+                                                    if let Ok(Some(m)) = st_ref.get_media_by_path(
+                                                        &f.path.to_string_lossy(),
+                                                    ) {
+                                                        let _ = st_ref
+                                                            .set_media_title(m.id, Some(title));
                                                     }
                                                 }
                                             }

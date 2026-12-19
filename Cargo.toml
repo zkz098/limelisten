@@ -30,13 +30,14 @@ cpal = "0.18"
 signalsmith-stretch = "0.1"
 redb = "5"
 hound = "3.5"
-zstd = { version = "0.14", default-features = false }
+rust-zstd = { version = "0.5", default-features = false }
 quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rten = "0.28"
 ptts = { version = "0.9", default-features = false, features = ["hf"] }
 realfft = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+proptest = "1"
 
 [profile.release]
 lto = "thin"

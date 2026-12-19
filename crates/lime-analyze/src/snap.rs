@@ -49,7 +49,7 @@ pub fn align_words_safe(words: &[Word], structure: &Structure) -> Vec<Word> {
         if out[0].start_ms == 0 && first_speech_start > 500 {
             let offset = first_speech_start;
             out[0].start_ms = offset;
-            out[0].end_ms = out[0].end_ms.max(offset + 100);
+            out[0].end_ms = out[0].end_ms.max(offset.saturating_add(100));
         }
     }
     let mut last_end = 0u64;
@@ -57,7 +57,7 @@ pub fn align_words_safe(words: &[Word], structure: &Structure) -> Vec<Word> {
         if w.start_ms < last_end {
             let len = w.end_ms.saturating_sub(w.start_ms).max(50);
             w.start_ms = last_end;
-            w.end_ms = w.start_ms + len;
+            w.end_ms = w.start_ms.saturating_add(len);
         }
         last_end = w.start_ms;
     }

@@ -2,7 +2,7 @@
 
 use super::Shared;
 use crossbeam_channel::{Sender, TrySendError};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::time::Duration;
 
 pub(crate) enum TriggerAction {
@@ -69,7 +69,7 @@ pub(crate) fn step_draining_eof(
     speed: f32,
     src_rate: u32,
 ) -> DrainStep {
-    if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
+    if shared.stream_failed.load(Acquire) || shared.quit.load(Acquire) {
         shared.playing.store(false, Relaxed);
         return DrainStep::Disconnected;
     }
@@ -103,14 +103,14 @@ pub(crate) fn send_block_checked(
         match tx.try_send((gen, b)) {
             Ok(()) => return SendOutcome::Sent,
             Err(TrySendError::Full(v)) => {
-                if shared.stream_failed.load(Relaxed) || shared.quit.load(Relaxed) {
+                if shared.stream_failed.load(Acquire) || shared.quit.load(Acquire) {
                     if let Some(pool) = free.as_deref_mut() {
                         pool.push(v.1);
                     }
                     return SendOutcome::Disconnected;
                 }
                 std::thread::sleep(Duration::from_millis(3));
-                if shared.gen.load(Relaxed) != gen {
+                if shared.gen.load(Acquire) != gen {
                     if let Some(pool) = free.as_deref_mut() {
                         pool.push(v.1);
                     }

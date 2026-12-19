@@ -229,11 +229,23 @@ run /ran/ drop off
 
 #[test]
 fn natural_sort_orders_numeric_chunks_by_value() {
-    let mut names = vec!["10.mp3", "2.mp3", "1.mp3", "模拟试题10.mp3", "模拟试题2.mp3"];
+    let mut names = vec![
+        "10.mp3",
+        "2.mp3",
+        "1.mp3",
+        "模拟试题10.mp3",
+        "模拟试题2.mp3",
+    ];
     names.sort_by(|a, b| natural_cmp(a, b));
     assert_eq!(
         names,
-        vec!["1.mp3", "2.mp3", "10.mp3", "模拟试题2.mp3", "模拟试题10.mp3"]
+        vec![
+            "1.mp3",
+            "2.mp3",
+            "10.mp3",
+            "模拟试题2.mp3",
+            "模拟试题10.mp3"
+        ]
     );
 }
 

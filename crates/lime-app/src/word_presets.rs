@@ -63,9 +63,8 @@ pub fn load_preset_lines(id: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut decoded = String::new();
-    if let Ok(mut dec) = zstd::stream::read::Decoder::new(meta.data) {
-        let _ = dec.read_to_string(&mut decoded);
-    }
+    let mut dec = rust_zstd::DecompressReader::new(meta.data);
+    let _ = dec.read_to_string(&mut decoded);
     decoded
         .lines()
         .map(str::trim)

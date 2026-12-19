@@ -495,7 +495,11 @@ pub fn scan_pdf_catalog_for_batch(
 
     on_progress(
         1.0,
-        &format!("扫描完成：共发现 {} 套试卷（{} 页）", entries.len(), total_pages),
+        &format!(
+            "扫描完成：共发现 {} 套试卷（{} 页）",
+            entries.len(),
+            total_pages
+        ),
     );
     Ok((entries, total_pages))
 }

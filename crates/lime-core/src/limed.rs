@@ -10,6 +10,7 @@
 
 use crate::{Chapter, Error, MaterialExercise, Result, Sentence};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const LIMED_MAGIC: &[u8; 5] = b"LIMED";
@@ -17,6 +18,8 @@ pub const LIMED_VERSION: u8 = 1;
 pub const COMPRESSION_ZSTD: u8 = 1;
 pub const COMPRESSION_NONE: u8 = 0;
 pub const HEADER_LEN: usize = 8;
+/// `.limed` 解压后 JSON 的最大体积（64 MiB），防恶意压缩炸弹导致 OOM。
+const MAX_LIMED_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LimedMeta {
@@ -76,8 +79,7 @@ impl LimedFile {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let json_bytes = serde_json::to_vec(self)
             .map_err(|e| Error::Limed(format!("json encode failed: {e}")))?;
-        let compressed = zstd::encode_all(&json_bytes[..], 3)
-            .map_err(|e| Error::Limed(format!("zstd compress failed: {e}")))?;
+        let compressed = rust_zstd::compress(&json_bytes, 6);
 
         let mut out = Vec::with_capacity(HEADER_LEN + compressed.len());
         out.extend_from_slice(LIMED_MAGIC);
@@ -115,9 +117,30 @@ impl LimedFile {
         let payload = &bytes[HEADER_LEN..];
 
         let json_bytes = match comp {
-            COMPRESSION_ZSTD => zstd::decode_all(payload)
-                .map_err(|e| Error::Limed(format!("zstd decompression failed: {e}")))?,
-            COMPRESSION_NONE => payload.to_vec(),
+            COMPRESSION_ZSTD => {
+                let decoder = rust_zstd::DecompressReader::new(payload);
+                let mut out = Vec::new();
+                decoder
+                    .take((MAX_LIMED_JSON_BYTES + 1) as u64)
+                    .read_to_end(&mut out)
+                    .map_err(|e| Error::Limed(format!("zstd decompression failed: {e}")))?;
+                if out.len() > MAX_LIMED_JSON_BYTES {
+                    return Err(Error::Limed(format!(
+                        "limed payload exceeds {} MiB limit",
+                        MAX_LIMED_JSON_BYTES / (1024 * 1024)
+                    )));
+                }
+                out
+            }
+            COMPRESSION_NONE => {
+                if payload.len() > MAX_LIMED_JSON_BYTES {
+                    return Err(Error::Limed(format!(
+                        "limed payload exceeds {} MiB limit",
+                        MAX_LIMED_JSON_BYTES / (1024 * 1024)
+                    )));
+                }
+                payload.to_vec()
+            }
             other => {
                 return Err(Error::Limed(format!("unknown compression type: {other}")));
             }

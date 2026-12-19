@@ -11,6 +11,7 @@ import { SettingsPage } from "settings_view.slint";
 import { WordReadView } from "word_read_view.slint";
 import { AboutModal, ExerciseModal } from "modals.slint";
 import { BatchPackModal } from "batch_pack_modal.slint";
+import { DictPopup } from "dict_popup.slint";
 
 export {
     MediaRow, ChapterRow, WordCell, WordListEntry, WhisperBuildRow,
@@ -192,6 +193,19 @@ export component MainWindow inherits Window {
     in-out property <string> bp-export-summary: "";
     in-out property <string> bp-export-warnings: "";
 
+    // ---- 内置离线词典弹窗状态 ----
+    in-out property <bool> show-dict-modal: false;
+    in-out property <string> dict-query: "";
+    in-out property <bool> dict-found: false;
+    in-out property <string> dict-word: "";
+    in-out property <string> dict-phonetic: "";
+    in-out property <string> dict-lemma-hint: "";
+    in-out property <string> dict-translation: "";
+    in-out property <string> dict-definition: "";
+    in-out property <string> dict-exchange: "";
+    in-out property <[string]> dict-badges: [];
+    in-out property <[string]> dict-suggestions: [];
+
     // ---- 回调命令 ----
     callback open-file();
     callback open-folder();
@@ -234,6 +248,11 @@ export component MainWindow inherits Window {
     callback toggle-auto-pause();
     callback export-subtitles(string);
     callback click-word(int);
+    callback lookup-word(int);
+    callback open-dict-modal();
+    callback close-dict-modal();
+    callback dict-search(string);
+    callback dict-speak(string);
     callback toggle-transcript();
     callback toggle-word-read();
     callback cycle-tts-voice();
@@ -414,6 +433,13 @@ export component MainWindow inherits Window {
                     label: "导入题目…";
                     compact: root.rail-compact;
                     clicked => { root.open-exercise-modal(); }
+                }
+                NavItem {
+                    icon: Ri.file-sub;
+                    label: "离线词典";
+                    active: root.show-dict-modal;
+                    compact: root.rail-compact;
+                    clicked => { root.open-dict-modal(); }
                 }
 
                 Rectangle { vertical-stretch: 1; }
@@ -882,6 +908,7 @@ export component MainWindow inherits Window {
                                 active-word: root.active-word;
                                 show-transcript: root.show-transcript;
                                 click-word(idx) => { root.click-word(idx); }
+                                lookup-word(idx) => { root.lookup-word(idx); }
                                 toggle-transcript() => { root.toggle-transcript(); }
                             }
 
@@ -1328,5 +1355,23 @@ export component MainWindow inherits Window {
         start-export => { root.bp-start-export(); }
         cancel-export => { root.bp-cancel-export(); }
         open-exported-pack => { root.bp-open-exported-pack(); }
+    }
+
+    DictPopup {
+        show: root.show-dict-modal;
+        query <=> root.dict-query;
+        found: root.dict-found;
+        word: root.dict-word;
+        phonetic: root.dict-phonetic;
+        lemma-hint: root.dict-lemma-hint;
+        translation: root.dict-translation;
+        definition: root.dict-definition;
+        exchange: root.dict-exchange;
+        badges: root.dict-badges;
+        suggestions: root.dict-suggestions;
+        tts-ready: root.tts-ready;
+        close => { root.close-dict-modal(); }
+        search(q) => { root.dict-search(q); }
+        speak(w) => { root.dict-speak(w); }
     }
 }

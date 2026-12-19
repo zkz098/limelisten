@@ -15,6 +15,7 @@
 
 mod batch_pack;
 mod cli;
+mod dict;
 mod download;
 mod exercise_sync;
 mod gui;

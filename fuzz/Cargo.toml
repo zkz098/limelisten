@@ -1,0 +1,51 @@
+[package]
+name = "limelisten-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lime-core = { path = "../crates/lime-core" }
+lime-tts = { path = "../crates/lime-tts" }
+
+[[bin]]
+name = "limeword_decode"
+path = "fuzz_targets/limeword_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "limed_decode"
+path = "fuzz_targets/limed_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_extract"
+path = "fuzz_targets/pdf_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "docx_extract"
+path = "fuzz_targets/docx_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exercise_parse"
+path = "fuzz_targets/exercise_parse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

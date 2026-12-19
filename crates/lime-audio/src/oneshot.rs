@@ -2,7 +2,10 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use lime_core::{Error, Result};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
 use std::sync::{Arc, Mutex};
 
 struct PlayBuffer {
@@ -60,7 +63,7 @@ impl OneShotPlayer {
     }
 
     pub fn is_failed(&self) -> bool {
-        self.stream_failed.load(Relaxed)
+        self.stream_failed.load(Acquire)
     }
 
     /// 立即播放一段单声道 PCM（自动重采样并扩展到设备声道数，打断正在播放的上一条短音频）。
@@ -158,7 +161,7 @@ where
                 }
             },
             move |err| {
-                stream_failed.store(true, Relaxed);
+                stream_failed.store(true, Release);
                 eprintln!("[lime-audio] oneshot stream err: {err}");
             },
             None,
