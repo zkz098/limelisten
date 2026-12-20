@@ -196,6 +196,7 @@ export component MainWindow inherits Window {
     // ---- 内置离线词典弹窗状态 ----
     in-out property <bool> show-dict-modal: false;
     in-out property <string> dict-query: "";
+    in-out property <string> dict-searched-query: "";
     in-out property <bool> dict-found: false;
     in-out property <string> dict-word: "";
     in-out property <string> dict-phonetic: "";
@@ -252,6 +253,7 @@ export component MainWindow inherits Window {
     callback open-dict-modal();
     callback close-dict-modal();
     callback dict-search(string);
+    callback dict-edited(string);
     callback dict-speak(string);
     callback toggle-transcript();
     callback toggle-word-read();
@@ -1360,6 +1362,7 @@ export component MainWindow inherits Window {
     DictPopup {
         show: root.show-dict-modal;
         query <=> root.dict-query;
+        searched-query: root.dict-searched-query;
         found: root.dict-found;
         word: root.dict-word;
         phonetic: root.dict-phonetic;
@@ -1372,6 +1375,7 @@ export component MainWindow inherits Window {
         tts-ready: root.tts-ready;
         close => { root.close-dict-modal(); }
         search(q) => { root.dict-search(q); }
+        edited(q) => { root.dict-edited(q); }
         speak(w) => { root.dict-speak(w); }
     }
 }
