@@ -386,9 +386,10 @@ pub fn tts_models_dir() -> PathBuf {
 pub const OCR_DET_FILENAME: &str = "ch_PP-OCRv4_det_infer.onnx";
 pub const OCR_REC_FILENAME: &str = "ch_PP-OCRv4_rec_infer.onnx";
 
-/// 离线 OCR 模型档位（轻量默认 / 目录档与按需高精度档）。
+/// 离线 OCR 模型档位（目录极速档、轻量默认正文档与按需高精度档）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OcrModelTier {
+    V6TinyRec,
     V6Small,
     V6Medium,
     V4Mobile,
@@ -397,6 +398,7 @@ pub enum OcrModelTier {
 impl OcrModelTier {
     pub fn id(self) -> &'static str {
         match self {
+            Self::V6TinyRec => "v6-tiny-rec",
             Self::V6Small => "v6-small",
             Self::V6Medium => "v6-medium",
             Self::V4Mobile => "v4-mobile",
@@ -405,6 +407,7 @@ impl OcrModelTier {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::V6TinyRec => "PP-OCRv6 Tiny Rec",
             Self::V6Small => "PP-OCRv6 Small",
             Self::V6Medium => "PP-OCRv6 Medium",
             Self::V4Mobile => "PP-OCRv4 Mobile",
@@ -413,7 +416,7 @@ impl OcrModelTier {
 
     pub fn det_filename(self) -> &'static str {
         match self {
-            Self::V6Small => "PP-OCRv6_det_small.onnx",
+            Self::V6TinyRec | Self::V6Small => "PP-OCRv6_det_small.onnx",
             Self::V6Medium => "PP-OCRv6_det_medium.onnx",
             Self::V4Mobile => OCR_DET_FILENAME,
         }
@@ -421,6 +424,7 @@ impl OcrModelTier {
 
     pub fn rec_filename(self) -> &'static str {
         match self {
+            Self::V6TinyRec => "PP-OCRv6_rec_tiny.onnx",
             Self::V6Small => "PP-OCRv6_rec_small.onnx",
             Self::V6Medium => "PP-OCRv6_rec_medium.onnx",
             Self::V4Mobile => OCR_REC_FILENAME,
@@ -431,16 +435,18 @@ impl OcrModelTier {
         const V6_SMALL_DET: &[&str] = &["https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx"];
         const V6_MED_DET: &[&str] = &["https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx"];
         match self {
-            Self::V6Small => (V6_SMALL_DET, 9_929_594),
+            Self::V6TinyRec | Self::V6Small => (V6_SMALL_DET, 9_929_594),
             Self::V6Medium => (V6_MED_DET, 62_119_454),
             Self::V4Mobile => (RAPIDOCR_WHL_URLS, RAPIDOCR_WHL_BYTES),
         }
     }
 
     pub fn rec_urls_and_bytes(self) -> (&'static [&'static str], u64) {
+        const V6_TINY_REC: &[&str] = &["https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_tiny.onnx"];
         const V6_SMALL_REC: &[&str] = &["https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx"];
         const V6_MED_REC: &[&str] = &["https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx"];
         match self {
+            Self::V6TinyRec => (V6_TINY_REC, 4_489_813),
             Self::V6Small => (V6_SMALL_REC, 21_234_383),
             Self::V6Medium => (V6_MED_REC, 76_629_984),
             Self::V4Mobile => (RAPIDOCR_WHL_URLS, RAPIDOCR_WHL_BYTES),

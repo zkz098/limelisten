@@ -33,10 +33,13 @@ static CACHED_OCR_ENGINES: Mutex<Vec<(OcrModelTier, OcrEngine)>> = Mutex::new(Ve
 pub(crate) fn resolve_ocr_tiers_from_spec(spec: Option<&str>) -> (OcrModelTier, OcrModelTier) {
     match spec.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("v4" | "v4-mobile") => (OcrModelTier::V4Mobile, OcrModelTier::V4Mobile),
+        Some("v6-tiny" | "v6-tiny-rec" | "tiny") => {
+            (OcrModelTier::V6TinyRec, OcrModelTier::V6TinyRec)
+        }
         Some("v6-small" | "small") => (OcrModelTier::V6Small, OcrModelTier::V6Small),
         Some("v6-medium" | "medium") => (OcrModelTier::V6Medium, OcrModelTier::V6Medium),
-        Some("hybrid" | "v6-hybrid") => (OcrModelTier::V6Small, OcrModelTier::V6Medium),
-        _ => (OcrModelTier::V6Small, OcrModelTier::V6Small),
+        Some("hybrid" | "v6-hybrid") => (OcrModelTier::V6TinyRec, OcrModelTier::V6Medium),
+        _ => (OcrModelTier::V6TinyRec, OcrModelTier::V6Small),
     }
 }
 

@@ -185,9 +185,18 @@ fn ocr_model_tier_and_hybrid_resolution() {
     use crate::paths::OcrModelTier;
     use crate::pdf_import::resolve_ocr_tiers_from_spec;
 
+    assert_eq!(OcrModelTier::V6TinyRec.id(), "v6-tiny-rec");
     assert_eq!(OcrModelTier::V6Small.id(), "v6-small");
     assert_eq!(OcrModelTier::V6Medium.id(), "v6-medium");
     assert_eq!(OcrModelTier::V4Mobile.id(), "v4-mobile");
+    assert_eq!(
+        OcrModelTier::V6TinyRec.det_filename(),
+        "PP-OCRv6_det_small.onnx"
+    );
+    assert_eq!(
+        OcrModelTier::V6TinyRec.rec_filename(),
+        "PP-OCRv6_rec_tiny.onnx"
+    );
     assert_eq!(
         OcrModelTier::V6Small.det_filename(),
         "PP-OCRv6_det_small.onnx"
@@ -210,6 +219,10 @@ fn ocr_model_tier_and_hybrid_resolution() {
         (OcrModelTier::V4Mobile, OcrModelTier::V4Mobile)
     );
     assert_eq!(
+        resolve_ocr_tiers_from_spec(Some("v6-tiny")),
+        (OcrModelTier::V6TinyRec, OcrModelTier::V6TinyRec)
+    );
+    assert_eq!(
         resolve_ocr_tiers_from_spec(Some("v6-small")),
         (OcrModelTier::V6Small, OcrModelTier::V6Small)
     );
@@ -219,11 +232,11 @@ fn ocr_model_tier_and_hybrid_resolution() {
     );
     assert_eq!(
         resolve_ocr_tiers_from_spec(Some("hybrid")),
-        (OcrModelTier::V6Small, OcrModelTier::V6Medium)
+        (OcrModelTier::V6TinyRec, OcrModelTier::V6Medium)
     );
     assert_eq!(
         resolve_ocr_tiers_from_spec(None),
-        (OcrModelTier::V6Small, OcrModelTier::V6Small)
+        (OcrModelTier::V6TinyRec, OcrModelTier::V6Small)
     );
 }
 
@@ -489,13 +502,16 @@ fn bench_ocr_pipeline_breakdown_when_present() {
         "[bench:8p] load={load_s:.3}s decode={dec_ms:.1}ms det={det_ms:.1}ms ({total_boxes} boxes) rec_single_fixed={rec_single_ms:.1}ms ({box_count_single} boxes) rec_pooled_dyn={rec_dyn_ms:.1}ms"
     );
 
-    // 2) Full 36-page catalog scan
+    // 2) Full 36-page catalog scan (matching production V6TinyRec default)
     let all_jpegs: Vec<&[u8]> = spans
         .iter()
         .map(|sp| &pdf_bytes[sp.range.clone()])
         .collect();
+    let mut cat_engine =
+        OcrEngine::load_or_download_tier(crate::paths::OcrModelTier::V6TinyRec, |_| {})
+            .expect("load tiny rec ocr");
     let t_cat_raw = Instant::now();
-    let hits = engine
+    let hits = cat_engine
         .scan_headers_pipelined(&all_jpegs, |_, _| {})
         .expect("scan headers");
     let cat_raw_s = t_cat_raw.elapsed().as_secs_f64();
