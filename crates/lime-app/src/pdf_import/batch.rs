@@ -1,4 +1,4 @@
-//! 跨试卷汇总去重页码的批量 PDF OCR（解锁多 Worker 并发并仅清理一次缓存）。
+//! 跨试卷汇总去重页码的批量 PDF OCR（连续队列解锁多 Worker 并发并仅清理一次缓存）。
 
 use super::{
     extract_single_paper_text, load_or_cache_pdf, page_cache_path, pdf_ocr_cache_dir,
@@ -8,8 +8,6 @@ use lime_core::exercise_ocr::PdfPaperEntry;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-const BATCH_OCR_WAVE_PAGES: usize = 8;
 
 /// 批量按需识别多套试卷目录：
 /// - 汇总所有选中试卷的未命中页码并去重；
@@ -101,39 +99,35 @@ fn run_missing_waves(
     on_progress: &mut impl FnMut(f32, &str),
 ) -> Result<(), String> {
     let total_missing = missing.len();
-    let mut completed = 0usize;
-    for wave in missing.chunks(BATCH_OCR_WAVE_PAGES) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("导出已取消".into());
-        }
-        let jpegs: Vec<&[u8]> = wave
-            .iter()
-            .map(|&page_idx| &bytes[spans[page_idx].range.clone()])
-            .collect();
-        let mut status_cb = |msg: &str| {
-            let ratio = (completed as f32 / total_missing as f32).clamp(0.0, 1.0);
-            on_progress(ratio, msg);
-        };
-        let fresh = with_ocr_engine_tier(body_tier, &mut status_cb, |engine, on_status| {
-            engine.recognize_jpegs_pipelined(&jpegs, |k, _| {
-                let done = completed + k + 1;
-                on_status(&format!("正在批量 OCR 识别（{done}/{total_missing} 页）…"));
-            })
-        })?;
-        for (&page_idx, text) in wave.iter().zip(fresh) {
-            if !text.trim().is_empty() {
-                let p = page_cache_path(cache_dir, body_tier, fp, page_idx);
-                let _ = crate::download::write_bytes_atomic(&p, text.as_bytes());
-            }
-            page_map.insert(page_idx, text);
-        }
-        completed += wave.len();
-        let ratio = (completed as f32 / total_missing as f32).clamp(0.0, 1.0);
-        on_progress(
-            ratio,
-            &format!("已完成批量 OCR 识别（{completed}/{total_missing} 页）"),
-        );
+    if cancel.load(Ordering::Relaxed) {
+        return Err("导出已取消".into());
     }
+    let jpegs: Vec<&[u8]> = missing
+        .iter()
+        .map(|&page_idx| &bytes[spans[page_idx].range.clone()])
+        .collect();
+    let last_ratio = std::cell::Cell::new(0.0f32);
+    let mut status_cb = |msg: &str| {
+        on_progress(last_ratio.get(), msg);
+    };
+    let fresh = with_ocr_engine_tier(body_tier, &mut status_cb, |engine, on_status| {
+        engine.recognize_jpegs_pipelined_cancellable(&jpegs, Some(cancel), |k, total| {
+            let done = k + 1;
+            last_ratio.set((done as f32 / total.max(1) as f32).clamp(0.0, 1.0));
+            on_status(&format!("正在批量 OCR 识别（{done}/{total_missing} 页）…"));
+        })
+    })?;
+    for (&page_idx, text) in missing.iter().zip(fresh) {
+        if !text.trim().is_empty() {
+            let p = page_cache_path(cache_dir, body_tier, fp, page_idx);
+            let _ = crate::download::write_bytes_atomic(&p, text.as_bytes());
+        }
+        page_map.insert(page_idx, text);
+    }
+    on_progress(
+        1.0,
+        &format!("已完成批量 OCR 识别（{total_missing}/{total_missing} 页）"),
+    );
     Ok(())
 }
 

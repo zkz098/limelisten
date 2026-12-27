@@ -405,3 +405,154 @@ fn audit_all_24_papers_when_present() {
         failures.join("\n")
     );
 }
+
+#[test]
+#[ignore = "detailed OCR stage breakdown and 36-page batch benchmark against local PDF"]
+fn bench_ocr_pipeline_breakdown_when_present() {
+    use std::time::Instant;
+
+    let pdf_path = Path::new("../../听力宝典题目1-12.pdf");
+    assert!(pdf_path.is_file(), "missing test PDF at {:?}", pdf_path);
+
+    let clear_cache = || {
+        let dir = crate::paths::cache_dir().join("pdf_ocr");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let s = entry.file_name().to_string_lossy().to_string();
+                if s.starts_with("catalog_v") || s.starts_with("page_v") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    };
+
+    let pdf_bytes = std::fs::read(pdf_path).expect("read pdf");
+    let spans = lime_core::pdf::extract_pdf_jpeg_spans(&pdf_bytes).expect("extract spans");
+    assert!(spans.len() >= 8, "expected >= 8 pages, got {}", spans.len());
+
+    let tier = crate::paths::OcrModelTier::V6Small;
+    let t_load = Instant::now();
+    let mut engine = OcrEngine::load_or_download_tier(tier, |_| {}).expect("load ocr");
+    let load_s = t_load.elapsed().as_secs_f64();
+
+    // 1) Single-worker breakdown on first 8 pages (body mode)
+    let first8: Vec<&[u8]> = spans[..8]
+        .iter()
+        .map(|sp| &pdf_bytes[sp.range.clone()])
+        .collect();
+    let t_dec = Instant::now();
+    let mut rgbs = Vec::with_capacity(8);
+    for &b in &first8 {
+        rgbs.push(preprocess::decode_jpeg_rgb(b).expect("decode jpeg"));
+    }
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let refs: Vec<&RgbImage> = rgbs.iter().collect();
+
+    let t_det = Instant::now();
+    let mut all_rows = Vec::with_capacity(8);
+    let mut total_boxes = 0usize;
+    for r in &refs {
+        let boxes = engine
+            .primary
+            .detect_boxes_with_max_side(r, DET_MAX_SIDE)
+            .expect("det");
+        total_boxes += boxes.len();
+        all_rows.push(preprocess::group_boxes_into_rows(boxes));
+    }
+    let det_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+
+    let t_rec_single = Instant::now();
+    let mut box_count_single = 0usize;
+    for (r, rows) in refs.iter().zip(all_rows.iter()) {
+        let res = engine
+            .primary
+            .recognize_rows_across_pages(
+                &[*r],
+                std::slice::from_ref(rows),
+                &engine.vocab,
+                REC_BATCH_SIZE,
+                false,
+            )
+            .expect("rec single");
+        box_count_single += res[0].iter().map(|row| row.len()).sum::<usize>();
+    }
+    let rec_single_ms = t_rec_single.elapsed().as_secs_f64() * 1000.0;
+
+    let t_rec_dyn = Instant::now();
+    let _res_dyn = engine
+        .primary
+        .recognize_rows_across_pages(&refs, &all_rows, &engine.vocab, REC_BATCH_SIZE, true)
+        .expect("rec dyn");
+    let rec_dyn_ms = t_rec_dyn.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "[bench:8p] load={load_s:.3}s decode={dec_ms:.1}ms det={det_ms:.1}ms ({total_boxes} boxes) rec_single_fixed={rec_single_ms:.1}ms ({box_count_single} boxes) rec_pooled_dyn={rec_dyn_ms:.1}ms"
+    );
+
+    // 2) Full 36-page catalog scan
+    let all_jpegs: Vec<&[u8]> = spans
+        .iter()
+        .map(|sp| &pdf_bytes[sp.range.clone()])
+        .collect();
+    let t_cat_raw = Instant::now();
+    let hits = engine
+        .scan_headers_pipelined(&all_jpegs, |_, _| {})
+        .expect("scan headers");
+    let cat_raw_s = t_cat_raw.elapsed().as_secs_f64();
+    let cat_entries = lime_core::exercise_ocr::build_pdf_catalog(&hits);
+    eprintln!(
+        "[bench:catalog_36p] raw_scan={cat_raw_s:.3}s entries={}",
+        cat_entries.len()
+    );
+    assert_eq!(cat_entries.len(), 24);
+
+    // 3) Full 36-page batch body OCR (load_catalog_papers_batch)
+    clear_cache();
+    let indexed: Vec<(usize, lime_core::exercise_ocr::PdfPaperEntry)> =
+        cat_entries.iter().cloned().enumerate().collect();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let t_batch = Instant::now();
+    let batch_out =
+        crate::pdf_import::load_catalog_papers_batch(pdf_path, &indexed, &cancel, |_, _| {})
+            .expect("batch load");
+    let batch_s = t_batch.elapsed().as_secs_f64();
+    let mut ok = 0usize;
+    let mut qs = 0usize;
+    let mut opts = 0usize;
+    for (i, entry) in cat_entries.iter().enumerate() {
+        let txt = batch_out
+            .get(&i)
+            .and_then(|r| r.as_ref().ok())
+            .unwrap_or_else(|| panic!("missing paper {}", entry.match_key));
+        let parsed =
+            crate::tianjin_merge::parse_exercises_for_mode(txt, 8, ExerciseMode::TianjinGaokao);
+        let q_c: usize = parsed.iter().map(|m| m.questions.len()).sum();
+        let o_c: usize = parsed
+            .iter()
+            .flat_map(|m| &m.questions)
+            .map(|q| q.options.len())
+            .sum();
+        qs += q_c;
+        opts += o_c;
+        if q_c == 15
+            && parsed
+                .iter()
+                .flat_map(|m| &m.questions)
+                .all(|q| q.options.len() == 3 && q.options.iter().all(|o| !o.trim().is_empty()))
+        {
+            ok += 1;
+        }
+    }
+    eprintln!("[bench:batch_36p] elapsed={batch_s:.3}s ok={ok}/24 qs={qs}/360 opts={opts}/1080");
+    assert_eq!(ok, 24);
+    assert_eq!(qs, 360);
+    assert_eq!(opts, 1080);
+
+    // 4) Direct pipelined body OCR (no model reload / no disk cache overhead)
+    let t_pipe = Instant::now();
+    let _texts = engine
+        .recognize_jpegs_pipelined(&all_jpegs, |_, _| {})
+        .expect("pipe body");
+    let pipe_s = t_pipe.elapsed().as_secs_f64();
+    eprintln!("[bench:pipe_36p] elapsed={pipe_s:.3}s");
+}

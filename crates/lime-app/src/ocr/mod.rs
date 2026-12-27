@@ -25,6 +25,7 @@ use preprocess::{
     write_bgr_nchw_into, TextBox, CATALOG_DET_MAX_SIDE, DET_MAX_SIDE, REC_HEIGHT,
 };
 
+const BODY_BATCH_SIZE: usize = 2;
 const REC_BATCH_SIZE: usize = 8;
 const CATALOG_REC_BATCH_SIZE: usize = 12;
 const REC_MAX_PAD_RATIO: f32 = 1.4;
@@ -70,7 +71,7 @@ impl OcrWorker {
         let page_rows: Vec<Vec<Vec<TextBox>>> =
             page_boxes.into_iter().map(group_boxes_into_rows).collect();
         let page_texts =
-            self.recognize_rows_across_pages(rgbs, &page_rows, vocab, REC_BATCH_SIZE, false)?;
+            self.recognize_rows_across_pages(rgbs, &page_rows, vocab, REC_BATCH_SIZE, true)?;
         Ok(page_rows
             .iter()
             .zip(page_texts.iter())
@@ -487,15 +488,31 @@ impl OcrEngine {
         Ok(out.pop().unwrap_or_default())
     }
 
-    /// 多 Worker 并行解码与全页 OCR 识别（单页独立 Det+Rec，兼顾吞吐与识别精度）。
+    /// 多 Worker 并行解码与全页 OCR 识别（跨小批动态分桶 Rec，兼顾吞吐与识别精度）。
     pub fn recognize_jpegs_pipelined(
         &mut self,
         jpegs: &[&[u8]],
         on_page: impl FnMut(usize, usize),
     ) -> Result<Vec<String>, String> {
-        run_jpegs_parallel_batched(self, jpegs, 1, on_page, &|worker, rgbs, vocab| {
-            worker.recognize_rgb_batch(rgbs, vocab)
-        })
+        self.recognize_jpegs_pipelined_cancellable(jpegs, None, on_page)
+    }
+
+    /// 可取消的多 Worker 并行全页 OCR 识别（避免波次硬屏障造成 Worker 长尾空转）。
+    pub fn recognize_jpegs_pipelined_cancellable(
+        &mut self,
+        jpegs: &[&[u8]],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_page: impl FnMut(usize, usize),
+    ) -> Result<Vec<String>, String> {
+        let batch_size = if jpegs.len() >= 4 { BODY_BATCH_SIZE } else { 1 };
+        run_jpegs_parallel_batched(
+            self,
+            jpegs,
+            batch_size,
+            cancel,
+            on_page,
+            &|worker, rgbs, vocab| worker.recognize_rgb_batch(rgbs, vocab),
+        )
     }
 
     /// 多 Worker 并行解码与轻量级批量标题目录扫描。
@@ -508,6 +525,7 @@ impl OcrEngine {
             self,
             jpegs,
             DET_BATCH_SIZE,
+            None,
             on_page,
             &|worker, rgbs, vocab| worker.scan_headers_batch(rgbs, vocab),
         )

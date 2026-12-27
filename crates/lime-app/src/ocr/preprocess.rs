@@ -4,7 +4,7 @@ use image::{ImageFormat, RgbImage};
 use std::collections::VecDeque;
 
 pub(super) const DET_MAX_SIDE: u32 = 1024;
-pub(super) const CATALOG_DET_MAX_SIDE: u32 = 640;
+pub(super) const CATALOG_DET_MAX_SIDE: u32 = 480;
 const DET_THRESH: f32 = 0.30;
 const DET_BOX_THRESH: f32 = 0.50;
 const DET_UNCLIP_RATIO: f32 = 1.60;
