@@ -1,6 +1,6 @@
 //! redb 表定义与持久化记录结构。
 
-use lime_core::{Error, Result};
+use lime_core::{Chapter, Error, MaterialExercise, Result, Sentence};
 use redb::TableDefinition;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -41,6 +41,16 @@ pub struct MediaUpsert {
     pub duration_ms: i64,
     pub sample_rate: i64,
     pub channels: i64,
+    pub title: Option<String>,
+}
+
+/// 批量导出的单轨完整写回 payload（在单个写事务内提交）。
+#[derive(Debug, Clone)]
+pub struct TrackWriteBack {
+    pub media: MediaUpsert,
+    pub chapters: Vec<Chapter>,
+    pub sentences: Vec<Sentence>,
+    pub exercises: Vec<MaterialExercise>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +86,20 @@ pub(crate) fn encode_json<T: Serialize + ?Sized>(val: &T) -> Result<Vec<u8>> {
 
 pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(store_err)
+}
+
+pub(crate) fn json_array_non_empty(bytes: &[u8]) -> bool {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    let trimmed = &bytes[start..end];
+    trimmed.len() > 2 && trimmed != b"[]" && trimmed != b"null"
 }
 
 pub(crate) fn now_ms() -> i64 {

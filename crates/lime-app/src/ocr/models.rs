@@ -13,11 +13,13 @@ pub(super) fn worker_pool_config(page_count: usize, batch_size: usize) -> (usize
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    if page_count < 4 || cores < 8 || page_count.div_ceil(batch_size.max(1)) < 2 {
+    let num_batches = page_count.div_ceil(batch_size.max(1));
+    if page_count < 4 || cores < 4 || num_batches < 2 {
         return (1, ocr_intra_threads());
     }
-    let intra = (cores / 4).clamp(2, 4);
-    (2, intra)
+    let workers = (cores / 4).clamp(2, 4).min(num_batches);
+    let intra = (cores / workers).clamp(2, 4);
+    (workers, intra)
 }
 
 pub(super) fn ocr_intra_threads() -> usize {

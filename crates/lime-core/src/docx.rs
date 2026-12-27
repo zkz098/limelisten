@@ -56,12 +56,76 @@ pub fn extract_docx_text(bytes: &[u8]) -> Result<String, DocxError> {
     Ok(text)
 }
 
+struct DocxParseState {
+    out: String,
+    paragraph: String,
+    in_text: bool,
+    fallback_depth: usize,
+}
+
+impl DocxParseState {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            paragraph: String::new(),
+            in_text: false,
+            fallback_depth: 0,
+        }
+    }
+
+    fn handle_start(&mut self, name: &str) {
+        if name == "Fallback" {
+            // 文本框常同时存在 Choice/Fallback，跳过 Fallback 避免文字重复
+            self.fallback_depth += 1;
+            return;
+        }
+        if self.fallback_depth > 0 {
+            return;
+        }
+        match name {
+            "p" => self.paragraph.clear(),
+            "t" => self.in_text = true,
+            "tab" => push_space(&mut self.paragraph),
+            "br" | "cr" => push_newline(&mut self.paragraph),
+            "noBreakHyphen" => self.paragraph.push('-'),
+            _ => {}
+        }
+    }
+
+    fn handle_empty(&mut self, name: &str) {
+        if self.fallback_depth > 0 {
+            return;
+        }
+        match name {
+            "tab" => push_space(&mut self.paragraph),
+            "br" | "cr" => push_newline(&mut self.paragraph),
+            "noBreakHyphen" => self.paragraph.push('-'),
+            _ => {}
+        }
+    }
+
+    fn handle_end(&mut self, name: &str) {
+        if name == "Fallback" {
+            self.fallback_depth = self.fallback_depth.saturating_sub(1);
+            return;
+        }
+        if self.fallback_depth > 0 {
+            return;
+        }
+        match name {
+            "p" => {
+                self.in_text = false;
+                flush_paragraph(&mut self.out, &mut self.paragraph);
+            }
+            "t" => self.in_text = false,
+            _ => {}
+        }
+    }
+}
+
 fn parse_document_xml(xml: &str) -> Result<String, DocxError> {
     let mut reader = Reader::from_str(xml);
-    let mut out = String::new();
-    let mut paragraph = String::new();
-    let mut in_text = false;
-    let mut fallback_depth = 0usize;
+    let mut st = DocxParseState::new();
 
     loop {
         let event = reader
@@ -69,68 +133,23 @@ fn parse_document_xml(xml: &str) -> Result<String, DocxError> {
             .map_err(|e| DocxError::Xml(e.to_string()))?;
         match event {
             Event::Eof => break,
-            Event::Start(e) => {
-                let name = local_name(e.name());
-                if name == "Fallback" {
-                    // 文本框常同时存在 Choice/Fallback，跳过 Fallback 避免文字重复
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match name {
-                    "p" => paragraph.clear(),
-                    "t" => in_text = true,
-                    "tab" => push_space(&mut paragraph),
-                    "br" | "cr" => push_newline(&mut paragraph),
-                    "noBreakHyphen" => paragraph.push('-'),
-                    _ => {}
-                }
+            Event::Start(e) => st.handle_start(local_name(e.name())),
+            Event::Empty(e) => st.handle_empty(local_name(e.name())),
+            Event::End(e) => st.handle_end(local_name(e.name())),
+            Event::Text(e) if st.in_text && st.fallback_depth == 0 => {
+                st.paragraph.push_str(&e.into_inner());
             }
-            Event::Empty(e) => {
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match local_name(e.name()) {
-                    "tab" => push_space(&mut paragraph),
-                    "br" | "cr" => push_newline(&mut paragraph),
-                    "noBreakHyphen" => paragraph.push('-'),
-                    _ => {}
-                }
-            }
-            Event::End(e) => {
-                let name = local_name(e.name());
-                if name == "Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match name {
-                    "p" => {
-                        in_text = false;
-                        flush_paragraph(&mut out, &mut paragraph);
-                    }
-                    "t" => in_text = false,
-                    _ => {}
-                }
-            }
-            Event::Text(e) if in_text && fallback_depth == 0 => {
-                paragraph.push_str(&e.into_inner());
-            }
-            Event::GeneralRef(e) if in_text && fallback_depth == 0 => {
+            Event::GeneralRef(e) if st.in_text && st.fallback_depth == 0 => {
                 let entity = format!("&{};", e.into_inner());
                 if let Ok(decoded) = quick_xml::escape::unescape(&entity) {
-                    paragraph.push_str(&decoded);
+                    st.paragraph.push_str(&decoded);
                 }
             }
             _ => {}
         }
     }
 
-    Ok(out)
+    Ok(st.out)
 }
 
 fn local_name<'a>(name: QName<'a>) -> &'a str {

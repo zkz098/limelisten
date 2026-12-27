@@ -8,7 +8,9 @@ mod format;
 
 use format::{decompress_block, decompress_lemmas, parse_index, parse_tsv_line, BlockMeta};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const BLOCK_CACHE_CAP: usize = 8;
 
 static BUILTIN_BYTES: &[u8] = include_bytes!("../assets/ecdict_core.limedict");
 
@@ -117,6 +119,7 @@ pub struct Dictionary {
     lemma_offset: usize,
     lemma_len: usize,
     lemmas: OnceLock<HashMap<String, String>>,
+    block_cache: Mutex<Vec<(usize, Arc<str>)>>,
 }
 
 impl Dictionary {
@@ -130,7 +133,30 @@ impl Dictionary {
             lemma_offset: idx.lemma_offset,
             lemma_len: idx.lemma_len,
             lemmas: OnceLock::new(),
+            block_cache: Mutex::new(Vec::with_capacity(BLOCK_CACHE_CAP)),
         })
+    }
+
+    fn get_block(&self, block_idx: usize) -> Option<Arc<str>> {
+        if let Ok(mut cache) = self.block_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(idx, _)| *idx == block_idx) {
+                let entry = cache.remove(pos);
+                let text = Arc::clone(&entry.1);
+                cache.push(entry);
+                return Some(text);
+            }
+        }
+        let decompressed: Arc<str> =
+            Arc::from(decompress_block(self.data, &self.blocks[block_idx])?);
+        if let Ok(mut cache) = self.block_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(idx, _)| *idx == block_idx) {
+                cache.remove(pos);
+            } else if cache.len() >= BLOCK_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push((block_idx, Arc::clone(&decompressed)));
+        }
+        Some(decompressed)
     }
 
     /// 词条总数。
@@ -160,7 +186,7 @@ impl Dictionary {
             Err(0) => return None,
             Err(i) => i - 1,
         };
-        let block_text = decompress_block(self.data, &self.blocks[block_idx])?;
+        let block_text = self.get_block(block_idx)?;
         for line in block_text.lines() {
             let word = line.split('\t').next().unwrap_or("");
             if word.eq_ignore_ascii_case(key) {
@@ -245,11 +271,12 @@ impl Dictionary {
             Err(i) => i - 1,
         };
         let mut out = Vec::with_capacity(limit);
-        for block in &self.blocks[start_block..] {
+        for block_idx in start_block..self.blocks.len() {
+            let block = &self.blocks[block_idx];
             if !block.first_key.starts_with(&prefix) && block.first_key.as_str() > prefix.as_str() {
                 break;
             }
-            let Some(text) = decompress_block(self.data, block) else {
+            let Some(text) = self.get_block(block_idx) else {
                 break;
             };
             for line in text.lines() {
@@ -390,11 +417,18 @@ mod tests {
 
     #[test]
     fn suggest_returns_sorted_prefix_matches() {
-        let hits = builtin().suggest("listen", 5);
+        let dict = builtin();
+        let hits = dict.suggest("listen", 5);
         assert!(!hits.is_empty());
         assert!(hits
             .iter()
             .all(|w| w.to_ascii_lowercase().starts_with("listen")));
+        // Repeat calls should hit the LRU block cache and produce identical results
+        assert_eq!(dict.suggest("listen", 5), hits);
+        assert_eq!(
+            dict.lookup_exact("listen").map(|e| e.word),
+            Some("listen".into())
+        );
     }
 
     #[test]

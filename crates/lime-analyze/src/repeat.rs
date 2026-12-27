@@ -55,6 +55,29 @@ pub fn merge_repeated_materials(chapters: &[Chapter], sentences: &[Sentence]) ->
     merge_repeated_materials_with(chapters, sentences, &RepeatParams::default()).chapters
 }
 
+fn collect_repeat_run(
+    mats: &[usize],
+    pos: usize,
+    tokens: &[Vec<String>],
+    consumed: &mut [bool],
+    params: &RepeatParams,
+) -> Vec<usize> {
+    let mi = mats[pos];
+    let mut run = vec![mi];
+    for &mj in &mats[pos + 1..] {
+        if consumed[mj] {
+            continue;
+        }
+        if is_repeat(&tokens[mi], &tokens[mj], params) {
+            run.push(mj);
+            consumed[mj] = true;
+        } else {
+            break;
+        }
+    }
+    run
+}
+
 /// 带参数与合并计数的版本。
 pub fn merge_repeated_materials_with(
     chapters: &[Chapter],
@@ -70,51 +93,17 @@ pub fn merge_repeated_materials_with(
         };
     }
 
-    // 题的父材料下标（normalize 之后已重建，可靠）
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut loose: Vec<usize> = Vec::new();
-    for (i, item) in list.iter().enumerate() {
-        if item.is_material() {
-            continue;
-        }
-        match item.parent {
-            Some(m) if m < n => children[m].push(i),
-            _ => loose.push(i),
-        }
-    }
-
-    let mats: Vec<usize> = (0..n).filter(|&i| list[i].is_material()).collect();
+    let (children, loose, mats) = partition_chapters(&list);
     let mut consumed = vec![false; n];
     let mut out: Vec<Chapter> = Vec::with_capacity(n);
     let mut merged = 0usize;
-
-    // 预先算好每份材料的词元，避免重复扫描句子
-    let tokens: Vec<Vec<String>> = (0..n)
-        .map(|i| material_tokens(&list[i], sentences))
-        .collect();
+    let tokens: Vec<Vec<String>> = list.iter().map(|c| material_tokens(c, sentences)).collect();
 
     for (pos, &mi) in mats.iter().enumerate() {
         if consumed[mi] {
             continue;
         }
-        // 往后找连续重复的材料（跳过已消费的与题）
-        let mut run = vec![mi];
-        let mut p = pos + 1;
-        while p < mats.len() {
-            let mj = mats[p];
-            p += 1;
-            if consumed[mj] {
-                continue;
-            }
-            if is_repeat(&tokens[mi], &tokens[mj], params) {
-                run.push(mj);
-                consumed[mj] = true;
-            } else {
-                break;
-            }
-        }
-
-        // 人工锁定时不合并（尊重用户修正）
+        let run = collect_repeat_run(&mats, pos, &tokens, &mut consumed, params);
         let locked = run.iter().any(|&m| is_material_locked(m, &list, &children));
         if run.len() == 1 || locked {
             for &m in &run {
@@ -122,15 +111,13 @@ pub fn merge_repeated_materials_with(
             }
             continue;
         }
-
         merged += run.len() - 1;
         push_merged_run(&list, &run, &mut out);
     }
 
-    for &i in &loose {
+    for i in loose {
         out.push(list[i].clone());
     }
-
     RepeatMerge {
         chapters: normalize_chapters(&out),
         merged,

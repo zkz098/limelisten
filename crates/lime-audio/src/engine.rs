@@ -10,24 +10,19 @@
 
 #[path = "engine_helpers.rs"]
 mod helpers;
+#[path = "engine_worker.rs"]
+mod worker;
 
-use crate::decode::Decoder;
-use crate::resample::LinearResampler;
 use crate::source::AudioInput;
-use crate::stretch::{Stretcher, BLOCK_FRAMES};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use helpers::{
-    normalize_channels, send_block_checked, step_draining_eof, update_pos_and_triggers, DrainStep,
-    SendOutcome, TriggerAction,
-};
 use std::path::Path;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::Arc;
-use std::time::Duration;
+use worker::worker_loop;
 
 use lime_core::{Error, Result};
 
@@ -137,9 +132,28 @@ impl Engine {
         Self::new_at_input(&input, start_pos_ms)
     }
 
+    /// 复用已探测好的 `AudioInfo` 打开文件并建立输出流，避免重复 probe。
+    pub fn new_at_with_info(
+        path: &Path,
+        info: crate::AudioInfo,
+        start_pos_ms: u64,
+    ) -> Result<Self> {
+        let input = AudioInput::from_path(path)?;
+        Self::new_at_input_with_info(&input, info, start_pos_ms)
+    }
+
     /// 从已解析的 `AudioInput` 建立输出流。
     pub fn new_at_input(input: &AudioInput, start_pos_ms: u64) -> Result<Self> {
         let info = crate::probe_input(input)?;
+        Self::new_at_input_with_info(input, info, start_pos_ms)
+    }
+
+    /// 从已解析的 `AudioInput` 与已知 `AudioInfo` 建立输出流，避免重复 probe。
+    pub fn new_at_input_with_info(
+        input: &AudioInput,
+        info: crate::AudioInfo,
+        start_pos_ms: u64,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -309,6 +323,70 @@ fn recycle(tx: &Sender<Vec<f32>>, v: Vec<f32>) {
     }
 }
 
+struct CallbackState {
+    dev_ch: usize,
+    cur: Vec<f32>,
+    cur_pos: usize,
+    local_gen: u64,
+    rx: Receiver<(u64, Vec<f32>)>,
+    recycle_tx: Sender<Vec<f32>>,
+}
+
+impl CallbackState {
+    fn sync_generation(&mut self, sh: &Shared) {
+        let gen = sh.gen.load(Acquire);
+        if gen == self.local_gen {
+            return;
+        }
+        while let Ok((_, v)) = self.rx.try_recv() {
+            recycle(&self.recycle_tx, v);
+        }
+        recycle(&self.recycle_tx, std::mem::take(&mut self.cur));
+        self.cur_pos = 0;
+        self.local_gen = gen;
+        sh.ack_gen.store(gen, Release);
+    }
+
+    fn pull_next_block(&mut self) -> bool {
+        while let Ok((g, v)) = self.rx.try_recv() {
+            if g != self.local_gen {
+                recycle(&self.recycle_tx, v);
+                continue;
+            }
+            recycle(&self.recycle_tx, std::mem::replace(&mut self.cur, v));
+            self.cur_pos = 0;
+            return true;
+        }
+        false
+    }
+
+    fn fill<T>(&mut self, data: &mut [T], sh: &Shared)
+    where
+        T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>,
+    {
+        self.sync_generation(sh);
+        let mut i = 0usize;
+        while i < data.len() {
+            if self.cur_pos >= self.cur.len() && !self.pull_next_block() {
+                for d in &mut data[i..] {
+                    *d = T::from_sample(0.0f32);
+                }
+                if sh.playing.load(Relaxed) {
+                    sh.underruns.fetch_add(1, Relaxed);
+                }
+                break;
+            }
+            let n = (self.cur.len() - self.cur_pos).min(data.len() - i);
+            for k in 0..n {
+                data[i + k] = T::from_sample(self.cur[self.cur_pos + k]);
+            }
+            i += n;
+            self.cur_pos += n;
+            sh.out_consumed.fetch_add((n / self.dev_ch) as u64, Relaxed);
+        }
+    }
+}
+
 fn build_typed<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -319,383 +397,27 @@ fn build_typed<T>(
 where
     T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32> + Send + 'static,
 {
-    // 注意：回调参数是**交错样本**，而位置换算全用**帧**。
-    // 这里不加 channel 归一化的话，立体声会把“已排队量”算成 2 倍，
-    // 导致可听位置被钉在 0（实测变成 0.38 倍速）。
-    let dev_ch = config.channels as usize;
-    let mut cur: Vec<f32> = Vec::new();
-    let mut cur_pos = 0usize;
-    let mut local_gen = 0u64;
+    let mut cb_state = CallbackState {
+        dev_ch: config.channels as usize,
+        cur: Vec::new(),
+        cur_pos: 0,
+        local_gen: 0,
+        rx,
+        recycle_tx,
+    };
     let sh = shared.clone();
     let sh_err = shared;
-    let stream = device
+    device
         .build_output_stream(
             config,
-            move |data: &mut [T], _| {
-                let gen = sh.gen.load(Acquire);
-                if gen != local_gen {
-                    // 丢弃全部已排队数据（跳转/暂停/循环时用），并把缓冲返还复用
-                    while let Ok((_, v)) = rx.try_recv() {
-                        recycle(&recycle_tx, v);
-                    }
-                    recycle(&recycle_tx, std::mem::take(&mut cur));
-                    cur_pos = 0;
-                    local_gen = gen;
-                    sh.ack_gen.store(gen, Release);
-                }
-                let mut i = 0usize;
-                while i < data.len() {
-                    if cur_pos >= cur.len() {
-                        match rx.try_recv() {
-                            Ok((g, v)) => {
-                                if g != local_gen {
-                                    recycle(&recycle_tx, v);
-                                    continue;
-                                }
-                                recycle(&recycle_tx, std::mem::replace(&mut cur, v));
-                                cur_pos = 0;
-                            }
-                            Err(_) => {
-                                for d in data[i..].iter_mut() {
-                                    *d = T::from_sample(0.0f32);
-                                }
-                                // 暂停/播完后队列本来就是空的，这不是欠载；
-                                // 否则 UI 上的 underrun 会一直涨，并导致无意义重绘。
-                                if sh.playing.load(Relaxed) {
-                                    sh.underruns.fetch_add(1, Relaxed);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    let n = (cur.len() - cur_pos).min(data.len() - i);
-                    for k in 0..n {
-                        data[i + k] = T::from_sample(cur[cur_pos + k]);
-                    }
-                    i += n;
-                    cur_pos += n;
-                    sh.out_consumed.fetch_add((n / dev_ch) as u64, Relaxed);
-                }
-            },
+            move |data: &mut [T], _| cb_state.fill(data, &sh),
             move |e| {
                 sh_err.stream_failed.store(true, Release);
                 eprintln!("[lime-audio] stream error: {e}");
             },
             None,
         )
-        .map_err(|e| Error::Decode(format!("build_output_stream: {e}")))?;
-    Ok(stream)
-}
-
-/// 传输线程：解码 → （重采样）→ 变速 → 入队；同时负责跳转/循环/自动暂停。
-///
-/// 性能：所有中间缓冲（解码块 / 声道归一化 / 重采样 / 输出）都在循环外分配一次并复用；
-/// 输出 Vec 由回调通过 `recycle_rx` 归还后再用，稳态下**每块不再有堆分配**。
-#[allow(clippy::too_many_arguments)]
-fn worker_loop(
-    input: &AudioInput,
-    shared: &Arc<Shared>,
-    tx: Sender<(u64, Vec<f32>)>,
-    recycle_rx: Receiver<Vec<f32>>,
-    cmd: Receiver<Cmd>,
-    device_rate: u32,
-    device_channels: usize,
-    start_pos_ms: u64,
-) -> Result<()> {
-    let mut dec = Decoder::open_input(input)?;
-    let src_rate = dec.sample_rate;
-    let src_ch = dec.channels;
-    let rate_scale = src_rate as f64 / device_rate as f64;
-    let mut stretch = Stretcher::new(device_channels, device_rate);
-    let mut resampler = if src_rate != device_rate {
-        Some(LinearResampler::new(src_rate, device_rate, device_channels))
-    } else {
-        None
-    };
-    let mut playing = false;
-    let mut pending_seek: Option<u64> = if start_pos_ms > 0 {
-        Some(start_pos_ms)
-    } else {
-        None
-    };
-    let mut resume_at: Option<u64> = None;
-    let mut src_fed: u64 = if start_pos_ms > 0 {
-        (start_pos_ms as f64 / 1000.0 * src_rate as f64) as u64
-    } else {
-        0
-    };
-    let mut gen = 0u64;
-    // 启动/跳转后要丢弃的预热输出帧数（否则开头是拉伸器的高频垃圾）
-    let mut skip_out: usize = stretch.warmup_frames();
-
-    // 复用的工作缓冲：只在首次到达峰值时分配，稳态下每块不再 malloc/free。
-    let mut src_block: Vec<f32> = Vec::new();
-    let mut norm: Vec<f32> = Vec::new();
-    let mut resample_pending: Vec<f32> = Vec::new();
-    let mut resampled: Vec<f32> = Vec::new();
-    let mut free: Vec<Vec<f32>> = Vec::new(); // 回调回收的输出缓冲池
-    let mut cmd_buf: Vec<Cmd> = Vec::with_capacity(8);
-    let mut draining_eof = false;
-
-    loop {
-        // 回收回调用完的输出缓冲（池化复用）
-        while let Ok(v) = recycle_rx.try_recv() {
-            if free.len() < QUEUE_BLOCKS + 4 {
-                free.push(v);
-            }
-        }
-
-        // ---- 命令 ----
-        // 暂停/播完时没有数据要产出，阻塞等命令即可；此前的 `sleep(4ms)` 会在
-        // 后台每秒唤醒 250 次，低功耗机器上既费电又阻止 CPU 进入深度休眠。
-        cmd_buf.clear();
-        if playing {
-            cmd_buf.extend(cmd.try_iter());
-        } else {
-            match cmd.recv() {
-                Ok(c) => cmd_buf.push(c),
-                Err(_) => return Ok(()),
-            }
-            cmd_buf.extend(cmd.try_iter());
-        }
-        for c in cmd_buf.drain(..) {
-            match c {
-                Cmd::Quit => {
-                    shared.playing.store(false, Relaxed);
-                    return Ok(());
-                }
-                Cmd::Play => {
-                    if let Some(ms) = resume_at.take() {
-                        pending_seek = Some(ms);
-                    } else if shared.eof.load(Relaxed) {
-                        pending_seek = Some(0);
-                    }
-                    playing = true;
-                    shared.playing.store(true, Relaxed);
-                }
-                Cmd::Pause => {
-                    let audible = shared.pos_ms.load(Relaxed);
-                    playing = false;
-                    draining_eof = false;
-                    shared.playing.store(false, Relaxed);
-                    resume_at = Some(audible);
-                    gen += 1;
-                    shared.gen.store(gen, Release);
-                }
-                Cmd::Seek(ms) => {
-                    pending_seek = Some(ms);
-                    resume_at = None;
-                    draining_eof = false;
-                    if !playing {
-                        // 暂停态跳转：直接定位并更新显示位置
-                        shared.pos_ms.store(clamp_target(ms, shared), Relaxed);
-                    }
-                    gen += 1;
-                    shared.gen.store(gen, Release);
-                }
-                Cmd::SetSpeed(s) => {
-                    let old_speed = stretch.speed();
-                    stretch.set_speed(s);
-                    shared.speed_milli.store((s * 1000.0) as u64, Relaxed);
-                    if playing && (old_speed - s).abs() > 1e-4 {
-                        let audible = shared.pos_ms.load(Relaxed);
-                        pending_seek = Some(audible);
-                        draining_eof = false;
-                        gen += 1;
-                        shared.gen.store(gen, Release);
-                    }
-                }
-                Cmd::Loop { a_ms, b_ms, count } => {
-                    shared.loop_a_ms.store(a_ms, Relaxed);
-                    shared.loop_b_ms.store(b_ms, Relaxed);
-                    shared.loop_left.store(count as u64, Relaxed);
-                }
-                Cmd::StopAt(ms) => {
-                    shared.stop_at_ms.store(ms, Relaxed);
-                    shared.reached_stop.store(false, Relaxed);
-                }
-            }
-        }
-
-        if !playing {
-            // 回到循环顶部阻塞等命令；跳转/循环等状态已记录，恢复播放时再生效。
-            continue;
-        }
-
-        // ---- 等待队列被回调清空（跳转生效的同步点）----
-        if gen != shared.ack_gen.load(Acquire) {
-            if shared.stream_failed.load(Acquire) || shared.quit.load(Acquire) {
-                shared.playing.store(false, Relaxed);
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            continue;
-        }
-
-        // ---- 执行挂起的跳转 ----
-        if let Some(ms) = pending_seek.take() {
-            let target = clamp_target(ms, shared);
-            dec.seek_ms(target)?;
-            stretch.reset();
-            skip_out = stretch.warmup_frames();
-            resample_pending.clear();
-            if let Some(r) = resampler.as_mut() {
-                *r = LinearResampler::new(src_rate, device_rate, device_channels);
-            }
-            // 位置计数归零：以目标位置为新起点
-            src_fed = (target as f64 / 1000.0 * src_rate as f64) as u64;
-            shared.src_fed.store(src_fed, Relaxed);
-            shared.out_produced.store(0, Relaxed);
-            shared.out_consumed.store(0, Relaxed);
-            shared.pos_ms.store(target, Relaxed);
-            shared.eof.store(false, Relaxed);
-            shared.finished.store(false, Relaxed);
-            draining_eof = false;
-        }
-
-        // ---- 尾部排空等待：等回调把最后 ~1.3s 队列播完再置 EOF ----
-        if draining_eof {
-            match step_draining_eof(shared, src_fed, rate_scale, stretch.speed(), src_rate) {
-                DrainStep::Disconnected => return Ok(()),
-                DrainStep::Wait => {}
-                DrainStep::Done => {
-                    playing = false;
-                    draining_eof = false;
-                    resume_at = Some(0);
-                }
-                DrainStep::LoopTo(la) => {
-                    pending_seek = Some(la);
-                    draining_eof = false;
-                    gen += 1;
-                    shared.gen.store(gen, Release);
-                }
-                DrainStep::StopAt(stop_at) => {
-                    playing = false;
-                    draining_eof = false;
-                    resume_at = Some(stop_at);
-                    gen += 1;
-                    shared.gen.store(gen, Release);
-                }
-            }
-            continue;
-        }
-
-        // ---- 解码一块（复用 src_block）----
-        src_block.clear();
-        while src_block.len() < BLOCK_FRAMES * src_ch {
-            match dec.next_packet()? {
-                Some(buf) => src_block.extend_from_slice(buf),
-                None => break,
-            }
-        }
-
-        let eof = src_block.len() < BLOCK_FRAMES * src_ch;
-        if src_block.is_empty() {
-            // 尾部：把变速器内部缓冲吐出来，然后等待队列真正播放完毕
-            let tail_frames = stretch.latency_frames().max(BLOCK_FRAMES);
-            let mut out = free.pop().unwrap_or_default();
-            out.clear();
-            out.resize(tail_frames * device_channels, 0.0);
-            stretch.flush(&mut out);
-            let tail_out_frames = (out.len() / device_channels) as u64;
-            match send_block_checked(&tx, shared, gen, out, None) {
-                SendOutcome::Sent => {
-                    let produced = shared.out_produced.load(Relaxed) + tail_out_frames;
-                    shared.out_produced.store(produced, Relaxed);
-                    draining_eof = true;
-                }
-                SendOutcome::Aborted => {}
-                SendOutcome::Disconnected => {
-                    shared.playing.store(false, Relaxed);
-                    return Ok(());
-                }
-            }
-            continue;
-        }
-
-        // ---- 声道数归一化（单声道 → 设备声道数）----
-        let frames = src_block.len() / src_ch;
-        let normalized = normalize_channels(&src_block, src_ch, device_channels, &mut norm);
-
-        // ---- 取一个可复用的输出缓冲 ----
-        let mut out = free.pop().unwrap_or_default();
-
-        // ---- 重采样兜底（流式保留未消费尾帧，复用 resampled）----
-        if let Some(r) = resampler.as_mut() {
-            r.process_streaming(&mut resample_pending, normalized, &mut resampled);
-            if resampled.is_empty() {
-                src_fed += frames as u64;
-                shared.src_fed.store(src_fed, Relaxed);
-                free.push(out);
-                continue;
-            }
-            stretch.process_into(&resampled, &mut out);
-        } else {
-            stretch.process_into(normalized, &mut out);
-        }
-
-        // ---- 丢弃预热输出（不算可听内容）----
-        if skip_out > 0 {
-            let frames_out = out.len() / device_channels;
-            let drop_frames = skip_out.min(frames_out);
-            skip_out -= drop_frames;
-            out.drain(..drop_frames * device_channels);
-        }
-        if out.is_empty() {
-            // 整块都被当作预热丢掉：仍要推进源位置，但不入队；缓冲放回池里
-            src_fed += frames as u64;
-            shared.src_fed.store(src_fed, Relaxed);
-            free.push(out);
-            continue;
-        }
-
-        let out_frames = out.len() / device_channels;
-
-        // ---- 入队（移动所有权；满时拿回来重试，设备断开或退出时立即收尾）----
-        match send_block_checked(&tx, shared, gen, out, Some(&mut free)) {
-            SendOutcome::Sent => {}
-            SendOutcome::Aborted => continue,
-            SendOutcome::Disconnected => {
-                shared.playing.store(false, Relaxed);
-                return Ok(());
-            }
-        }
-
-        src_fed += frames as u64;
-        shared.src_fed.store(src_fed, Relaxed);
-        let produced = shared.out_produced.load(Relaxed) + out_frames as u64;
-        shared.out_produced.store(produced, Relaxed);
-
-        // ---- 更新可听位置、A-B 循环与题间自动暂停 ----
-        match update_pos_and_triggers(
-            shared,
-            src_fed,
-            produced,
-            rate_scale,
-            stretch.speed(),
-            src_rate,
-        ) {
-            TriggerAction::LoopTo(la) => {
-                pending_seek = Some(la);
-                gen += 1;
-                shared.gen.store(gen, Release);
-                continue;
-            }
-            TriggerAction::StopAt(stop_at) => {
-                playing = false;
-                resume_at = Some(stop_at);
-                gen += 1;
-                shared.gen.store(gen, Release);
-                continue;
-            }
-            TriggerAction::None => {}
-        }
-
-        if eof {
-            // 下一轮 src_block 会为空，进入上面的收尾分支（把变速器残留输出吐完）
-            let _ = eof;
-        }
-    }
+        .map_err(|e| Error::Decode(format!("build_output_stream: {e}")))
 }
 
 #[cfg(test)]

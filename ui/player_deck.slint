@@ -1,0 +1,328 @@
+import { Slider } from "std-widgets.slint";
+import { Theme, Ri } from "theme.slint";
+import { RiButton, RiIcon, AudioVisualizer } from "components.slint";
+
+export component TopContextBar inherits Rectangle {
+    in property <float> transcribe-progress: -1.0;
+    in property <bool> playing: false;
+    in property <string> current-track-title: "";
+    in property <string> status: "";
+    in-out property <bool> show-export-menu: false;
+
+    callback analyze();
+    callback transcribe();
+
+    height: 52px;
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+    clip: true;
+
+    if root.transcribe-progress >= 0 : Rectangle {
+        y: parent.height - 3px;
+        x: 0px;
+        height: 3px;
+        width: parent.width * max(0.01, min(1.0, root.transcribe-progress));
+        background: Theme.primary;
+        animate width { duration: 200ms; easing: ease-out; }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 14px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+
+        if !root.playing : RiIcon { icon: Ri.music; icon-size: 16px; icon-color: Theme.text-muted; }
+        if root.playing : AudioVisualizer { playing: root.playing; }
+
+        Text {
+            text: root.current-track-title;
+            color: root.playing ? Theme.primary-text : Theme.text-title;
+            font-size: 14px;
+            font-weight: 700;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            height: 24px;
+            max-width: 240px;
+            border-radius: 12px;
+            background: Theme.bg-subtle;
+            border-width: 1px;
+            border-color: Theme.border-light;
+            HorizontalLayout {
+                padding-left: 10px; padding-right: 10px; alignment: center;
+                Text {
+                    text: root.status;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Rectangle { width: 1px; height: 22px; background: Theme.border-light; }
+
+        RiButton {
+            icon: Ri.scissors;
+            text: "切分";
+            btn-height: 32px;
+            clicked => { root.analyze(); }
+        }
+        RiButton {
+            icon: Ri.captions;
+            text: root.transcribe-progress >= 0 ? "取消转写 " + round(root.transcribe-progress * 100) + "%" : "转写字幕";
+            primary: root.transcribe-progress >= 0;
+            btn-height: 32px;
+            clicked => { root.transcribe(); }
+        }
+        RiButton {
+            icon: Ri.save;
+            text: "保存 / 导出";
+            trailing-icon: Ri.arrow-down-s;
+            active: root.show-export-menu;
+            btn-height: 32px;
+            clicked => { root.show-export-menu = !root.show-export-menu; }
+        }
+    }
+}
+
+export component PresentationControlBar inherits Rectangle {
+    in property <bool> playing: false;
+    in property <string> time-display: "";
+    in property <float> position: 0.0;
+    in property <float> duration: 0.0;
+    in-out property <float> font-scale: 100.0;
+
+    callback play-pause();
+    callback seek-to(float);
+
+    height: 50px;
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+
+    HorizontalLayout {
+        padding-left: 16px; padding-right: 16px; spacing: 14px; cross-axis-alignment: center;
+        RiButton {
+            primary: true; icon: root.playing ? Ri.pause : Ri.play;
+            text: root.playing ? "暂停" : "播放"; btn-height: 34px;
+            clicked => { root.play-pause(); }
+        }
+        Text { text: root.time-display; color: Theme.text-main; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+        Slider {
+            horizontal-stretch: 1; value: root.position; minimum: 0; maximum: max(root.duration, 1);
+            changed => { root.seek-to(self.value); }
+        }
+        Rectangle { width: 1px; height: 22px; background: Theme.border-light; }
+        Text { text: "字号"; color: Theme.text-secondary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+        Slider {
+            width: 110px;
+            minimum: 75;
+            maximum: 160;
+            step: 5;
+            value: root.font-scale;
+            changed => { root.font-scale = Math.round(self.value); }
+        }
+        Rectangle {
+            width: 46px;
+            height: 26px;
+            border-radius: 6px;
+            background: reset-font-touch.has-hover ? Theme.bg-subtle : transparent;
+            Text {
+                text: Math.round(root.font-scale) + "%";
+                color: Math.round(root.font-scale) != 100 ? Theme.primary-text : Theme.text-main;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            reset-font-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.font-scale = 100.0; }
+            }
+        }
+    }
+}
+
+export component PlayerDeck inherits Rectangle {
+    in property <bool> compact-window: false;
+    in property <string> time-display: "";
+    in property <float> position: 0.0;
+    in property <float> duration: 0.0;
+    in property <string> underruns: "";
+    in property <string> info: "1.0x";
+    in property <bool> playing: false;
+    in property <int> loop-count: 0;
+    in property <bool> auto-pause: false;
+
+    callback seek-to(float);
+    callback speed-down();
+    callback speed-up();
+    callback prev-chapter();
+    callback play-pause();
+    callback next-chapter();
+    callback loop-cycle();
+    callback toggle-auto-pause();
+
+    height: root.compact-window ? 88px : 98px;
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+
+    VerticalLayout {
+        padding-left: 18px; padding-right: 18px;
+        padding-top: root.compact-window ? 8px : 10px;
+        padding-bottom: root.compact-window ? 8px : 10px;
+        spacing: root.compact-window ? 4px : 8px;
+
+        HorizontalLayout {
+            spacing: 12px; height: 24px;
+            Text { text: root.time-display; color: Theme.text-secondary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+            Slider {
+                horizontal-stretch: 1; value: root.position; minimum: 0; maximum: max(root.duration, 1);
+                changed => { root.seek-to(self.value); }
+            }
+            if root.underruns != "" : Text { text: root.underruns; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+
+            HorizontalLayout {
+                spacing: 6px; cross-axis-alignment: center;
+                RiButton { icon: Ri.subtract; btn-height: 30px; h-pad: 8px; clicked => { root.speed-down(); } }
+                Text { text: root.info; color: Theme.text-title; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 42px; horizontal-alignment: center; }
+                RiButton { icon: Ri.add; btn-height: 30px; h-pad: 8px; clicked => { root.speed-up(); } }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 10px; cross-axis-alignment: center;
+                RiButton { icon: Ri.skip-back; text: root.compact-window ? "" : "上一题"; btn-height: 34px; clicked => { root.prev-chapter(); } }
+                RiButton {
+                    primary: true; icon: root.playing ? Ri.pause : Ri.play;
+                    text: root.playing ? "暂停" : "播放"; btn-height: 36px; h-pad: 18px;
+                    clicked => { root.play-pause(); }
+                }
+                RiButton { icon: Ri.skip-forward; text: root.compact-window ? "" : "下一题"; btn-height: 34px; clicked => { root.next-chapter(); } }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 6px; cross-axis-alignment: center;
+                RiButton {
+                    icon: root.loop-count == 0 ? Ri.repeat : Ri.repeat-one;
+                    text: root.loop-count == 0 ? "不循环" : "循环 " + root.loop-count + " 次";
+                    active: root.loop-count > 0;
+                    btn-height: 30px;
+                    clicked => { root.loop-cycle(); }
+                }
+                RiButton {
+                    icon: root.auto-pause ? Ri.pause-circle : Ri.play-circle;
+                    text: root.auto-pause ? "自动暂停" : "连播";
+                    active: root.auto-pause;
+                    btn-height: 30px;
+                    clicked => { root.toggle-auto-pause(); }
+                }
+            }
+        }
+    }
+}
+
+export component ExportMenuOverlay inherits Rectangle {
+    in property <bool> has-chapters: false;
+    in property <bool> has-subtitles: false;
+    in property <bool> has-exercises: false;
+    in property <bool> tts-installed: false;
+    in property <bool> tts-downloading: false;
+    in property <int> main-tab: 0;
+    in property <int> wr-entries-len: 0;
+    in-out property <bool> show-export-menu: false;
+
+    callback save-limed();
+    callback export-pack();
+    callback export-multi-pack();
+    callback open-batch-pack-modal();
+    callback export-limeword();
+    callback wr-export-limeword();
+    callback export-subtitles(string);
+
+    x: 0px; y: 0px; width: 100%; height: 100%;
+    TouchArea { clicked => { root.show-export-menu = false; } }
+
+    Rectangle {
+        x: parent.width - 234px;
+        y: 72px;
+        width: 230px;
+        height: 314px;
+        background: Theme.bg-card;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            RiButton {
+                icon: Ri.save; text: "保存工程 (.limed)"; btn-height: 34px;
+                enabled: root.has-chapters || root.has-subtitles || root.has-exercises;
+                clicked => { root.show-export-menu = false; root.save-limed(); }
+            }
+            RiButton {
+                icon: Ri.save; text: "导出便携课包 (.limepack)"; btn-height: 34px;
+                enabled: root.has-chapters || root.has-subtitles || root.has-exercises;
+                clicked => { root.show-export-menu = false; root.export-pack(); }
+            }
+            RiButton {
+                icon: Ri.save; text: "导出合集课包 (多音频)"; btn-height: 34px;
+                clicked => { root.show-export-menu = false; root.export-multi-pack(); }
+            }
+            RiButton {
+                icon: Ri.merge; text: "批量配对导出 (PDF+文件夹)"; btn-height: 34px;
+                clicked => { root.show-export-menu = false; root.open-batch-pack-modal(); }
+            }
+            RiButton {
+                icon: Ri.save; text: "导出离线词库 (.limeword)"; btn-height: 34px;
+                enabled: root.tts-installed && (root.has-subtitles || root.wr-entries-len > 0) && !root.tts-downloading;
+                clicked => {
+                    root.show-export-menu = false;
+                    if (root.main-tab == 3 && root.wr-entries-len > 0) || !root.has-subtitles {
+                        root.wr-export-limeword();
+                    } else {
+                        root.export-limeword();
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border-light; }
+            RiButton {
+                icon: Ri.file-sub; text: "导出 SRT 字幕"; btn-height: 32px;
+                enabled: root.has-subtitles;
+                clicked => { root.show-export-menu = false; root.export-subtitles("srt"); }
+            }
+            RiButton {
+                icon: Ri.file-sub; text: "导出 LRC 歌词"; btn-height: 32px;
+                enabled: root.has-subtitles;
+                clicked => { root.show-export-menu = false; root.export-subtitles("lrc"); }
+            }
+            RiButton {
+                icon: Ri.file-sub; text: "导出 TXT 纯文本"; btn-height: 32px;
+                enabled: root.has-subtitles;
+                clicked => { root.show-export-menu = false; root.export-subtitles("txt"); }
+            }
+        }
+    }
+}

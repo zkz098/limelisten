@@ -1,18 +1,23 @@
 //! 库与缓存：基于纯 Rust `redb`（库/进度/分析缓存/题目）。
 
+mod batch;
 mod schema;
 #[cfg(test)]
 mod tests;
 
+use batch::{
+    load_cache_flags_impl, upsert_media_batch_impl, upsert_media_in_tx_indexed,
+    write_back_tracks_batch_impl,
+};
 use lime_core::{
     normalize_chapters, Chapter, ChapterLevel, ChapterSource, Error, MaterialExercise, Media,
     Result, Sentence,
 };
-use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{Database, ReadableDatabase, ReadableTable};
 use schema::{
-    decode_json, encode_json, now_ms, store_err, AnalysisRecord, MediaRecord, ANALYSIS_TABLE,
-    CHAPTER_TABLE, EXERCISE_TABLE, KEY_NEXT_MEDIA_ID, KEY_SCHEMA_VERSION, LISTEN_STAT_TABLE,
-    MEDIA_PATH_INDEX, MEDIA_TABLE, META_TABLE, PROGRESS_TABLE, SENTENCE_TABLE,
+    decode_json, encode_json, json_array_non_empty, now_ms, store_err, AnalysisRecord, MediaRecord,
+    ANALYSIS_TABLE, CHAPTER_TABLE, EXERCISE_TABLE, KEY_NEXT_MEDIA_ID, KEY_SCHEMA_VERSION,
+    LISTEN_STAT_TABLE, MEDIA_PATH_INDEX, MEDIA_TABLE, META_TABLE, PROGRESS_TABLE, SENTENCE_TABLE,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,7 +25,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-pub use schema::{MediaItem, MediaUpsert, SCHEMA_VERSION};
+pub use schema::{MediaItem, MediaUpsert, TrackWriteBack, SCHEMA_VERSION};
 
 #[derive(Clone)]
 pub struct Store {
@@ -92,7 +97,8 @@ impl Store {
         channels: i64,
     ) -> Result<i64> {
         let tx = self.db.begin_write().map_err(store_err)?;
-        let id = upsert_media_in_tx(
+        let mut reloc_idx = None;
+        let id = upsert_media_in_tx_indexed(
             &tx,
             &MediaUpsert {
                 path: path.to_string(),
@@ -101,25 +107,28 @@ impl Store {
                 duration_ms,
                 sample_rate,
                 channels,
+                title: None,
             },
             now_ms(),
+            &mut reloc_idx,
         )?;
         tx.commit().map_err(store_err)?;
         Ok(id)
     }
 
-    /// 批量入库（文件夹扫描用）：单事务，避免每个文件一次落盘。
+    /// 批量入库（文件夹扫描用）：单事务 + 一次性重定位索引，避免 O(M*N) 与多次 fsync。
     pub fn upsert_media_batch(&self, items: &[MediaUpsert]) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let tx = self.db.begin_write().map_err(store_err)?;
-        let now = now_ms();
-        for item in items {
-            upsert_media_in_tx(&tx, item, now)?;
-        }
-        tx.commit().map_err(store_err)?;
-        Ok(())
+        upsert_media_batch_impl(&self.db, items)
+    }
+
+    /// 批量写回（导出课包后）：单事务提交媒体、章节、字幕与试题。
+    pub fn write_back_tracks_batch(&self, tracks: &[TrackWriteBack]) -> Result<()> {
+        write_back_tracks_batch_impl(&self.db, tracks)
+    }
+
+    /// 零反序列化查询所有媒体的 `(has_chapters, has_subtitles, has_exercises)` 标记。
+    pub fn load_cache_flags(&self) -> Result<HashMap<String, (bool, bool, bool)>> {
+        load_cache_flags_impl(&self.db)
     }
 
     /// 设置或清除媒体的自定义展示标题（如多轨 `.limepack` 内的曲目名）。
@@ -201,12 +210,10 @@ impl Store {
                 }
                 None => (0, 0),
             };
-            let is_analyzed = match chapter_table.get(rec.id).map_err(store_err)? {
-                Some(g) => decode_json::<Vec<Chapter>>(g.value())
-                    .map(|cs| !cs.is_empty())
-                    .unwrap_or(false),
-                None => false,
-            };
+            let is_analyzed = chapter_table
+                .get(rec.id)
+                .map_err(store_err)?
+                .is_some_and(|g| json_array_non_empty(g.value()));
             let plays = plays_by_media.get(&rec.id).copied().unwrap_or(0).max(0) as u32;
             let filename = rec.title.clone().unwrap_or_else(|| {
                 Path::new(&rec.path)
@@ -378,7 +385,13 @@ impl Store {
     }
 
     pub fn has_analysis(&self, media_id: i64) -> Result<bool> {
-        Ok(!self.load_chapters(media_id)?.is_empty())
+        let tx = self.db.begin_read().map_err(store_err)?;
+        let table = tx.open_table(CHAPTER_TABLE).map_err(store_err)?;
+        let non_empty = table
+            .get(media_id)
+            .map_err(store_err)?
+            .is_some_and(|g| json_array_non_empty(g.value()));
+        Ok(non_empty)
     }
 
     pub fn save_progress(&self, media_id: i64, pos_ms: u64, chapter_ordinal: u32) -> Result<()> {
@@ -541,99 +554,7 @@ fn backup_incompatible_db(path: &Path) {
     let _ = std::fs::rename(path, Path::new(&bak));
 }
 
-fn find_relocated_media(
-    media_table: &redb::Table<i64, &[u8]>,
-    new_path: &str,
-    size: i64,
-) -> Result<Option<(i64, String, i64)>> {
-    if size <= 0 {
-        return Ok(None);
-    }
-    let Some(new_name) = Path::new(new_path).file_name() else {
-        return Ok(None);
-    };
-    for entry in media_table.iter().map_err(store_err)? {
-        let (_, v) = entry.map_err(store_err)?;
-        let Ok(rec) = decode_json::<MediaRecord>(v.value()) else {
-            continue;
-        };
-        let (old_base, _) = lime_core::split_pack_track_path(Path::new(&rec.path));
-        if rec.size == size
-            && Path::new(&rec.path).file_name() == Some(new_name)
-            && !old_base.exists()
-        {
-            return Ok(Some((rec.id, rec.path, rec.added_at)));
-        }
-    }
-    Ok(None)
-}
-
-fn upsert_media_in_tx(tx: &WriteTransaction, item: &MediaUpsert, now: i64) -> Result<i64> {
-    let mut idx_table = tx.open_table(MEDIA_PATH_INDEX).map_err(store_err)?;
-    let mut media_table = tx.open_table(MEDIA_TABLE).map_err(store_err)?;
-
-    let existing_id = idx_table
-        .get(item.path.as_str())
-        .map_err(store_err)?
-        .map(|g| g.value());
-
-    let (id, added_at, old_title) = if let Some(id) = existing_id {
-        let old_rec = media_table
-            .get(id)
-            .map_err(store_err)?
-            .map(|g| decode_json::<MediaRecord>(g.value()))
-            .transpose()?;
-        let old_added = old_rec.as_ref().map(|r| r.added_at).unwrap_or(now);
-        let old_title = old_rec.and_then(|r| r.title);
-        (id, old_added, old_title)
-    } else if let Some((old_id, old_path, old_added)) =
-        find_relocated_media(&media_table, &item.path, item.size)?
-    {
-        let old_title = media_table
-            .get(old_id)
-            .map_err(store_err)?
-            .map(|g| decode_json::<MediaRecord>(g.value()))
-            .transpose()?
-            .and_then(|r| r.title);
-        let _ = idx_table.remove(old_path.as_str());
-        idx_table
-            .insert(item.path.as_str(), old_id)
-            .map_err(store_err)?;
-        (old_id, old_added, old_title)
-    } else {
-        let mut meta = tx.open_table(META_TABLE).map_err(store_err)?;
-        let next_id = meta
-            .get(KEY_NEXT_MEDIA_ID)
-            .map_err(store_err)?
-            .map(|g| g.value())
-            .unwrap_or(1);
-        meta.insert(KEY_NEXT_MEDIA_ID, next_id + 1)
-            .map_err(store_err)?;
-        idx_table
-            .insert(item.path.as_str(), next_id as i64)
-            .map_err(store_err)?;
-        (next_id as i64, now, None)
-    };
-
-    let rec = MediaRecord {
-        id,
-        path: item.path.clone(),
-        size: item.size,
-        mtime: item.mtime,
-        duration_ms: item.duration_ms,
-        sample_rate: item.sample_rate,
-        channels: item.channels,
-        added_at,
-        title: old_title,
-    };
-    let bytes = encode_json(&rec)?;
-    media_table
-        .insert(id, bytes.as_slice())
-        .map_err(store_err)?;
-    Ok(id)
-}
-
-fn merge_locked_chapters(existing: &[Chapter], incoming: &[Chapter]) -> Vec<Chapter> {
+pub(crate) fn merge_locked_chapters(existing: &[Chapter], incoming: &[Chapter]) -> Vec<Chapter> {
     let mut kept: Vec<Chapter> = existing.iter().filter(|c| c.locked).cloned().collect();
     if kept.is_empty() {
         return incoming.to_vec();
@@ -661,12 +582,17 @@ fn merge_locked_chapters(existing: &[Chapter], incoming: &[Chapter]) -> Vec<Chap
     normalize_chapters(&out)
 }
 
-/// 播放进度异步写线程：UI 线程只投递，不阻塞界面。
+enum SaveCmd {
+    Progress(i64, u64, u32),
+    BumpStat(i64, i64, bool),
+}
+
+/// 播放进度与统计异步写线程：UI 线程只投递，不阻塞界面。
 ///
 /// 通过共享 `Store`（内部为 `Arc<redb::Database>`）在独立线程写入，
 /// 避免同进程多次打开 `redb` 文件导致锁冲突。
 pub struct ProgressSaver {
-    tx: Option<Sender<(i64, u64, u32)>>,
+    tx: Option<Sender<SaveCmd>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -677,9 +603,18 @@ impl ProgressSaver {
         let handle = std::thread::Builder::new()
             .name("lime-progress".into())
             .spawn(move || {
-                while let Ok((media_id, pos_ms, chapter_ordinal)) = rx.recv() {
-                    if let Err(e) = store.save_progress(media_id, pos_ms, chapter_ordinal) {
-                        eprintln!("[lime-store] 进度保存失败: {e}");
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SaveCmd::Progress(media_id, pos_ms, chapter_ordinal) => {
+                            if let Err(e) = store.save_progress(media_id, pos_ms, chapter_ordinal) {
+                                eprintln!("[lime-store] 进度保存失败: {e}");
+                            }
+                        }
+                        SaveCmd::BumpStat(media_id, chapter_id, loops) => {
+                            if let Err(e) = store.bump_stat(media_id, chapter_id, loops) {
+                                eprintln!("[lime-store] 统计更新失败: {e}");
+                            }
+                        }
                     }
                 }
             })
@@ -692,7 +627,13 @@ impl ProgressSaver {
 
     pub fn save(&self, media_id: i64, pos_ms: u64, chapter_ordinal: u32) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send((media_id, pos_ms, chapter_ordinal));
+            let _ = tx.send(SaveCmd::Progress(media_id, pos_ms, chapter_ordinal));
+        }
+    }
+
+    pub fn bump_stat(&self, media_id: i64, chapter_id: i64, loops: bool) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SaveCmd::BumpStat(media_id, chapter_id, loops));
         }
     }
 }

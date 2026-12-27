@@ -52,236 +52,16 @@ impl ExerciseParser {
         mode: ExerciseMode,
     ) -> Vec<MaterialExercise> {
         let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
-
-        // 正则表达式定义
-        // 材料标题行，支持常见的英文与中文各类标题形式：
-        // 1. 标准前缀: "Text 1", "Passage 2", "Section A", "Conversation 1", "Dialogue 1", "材料 1", "听力材料"
-        // 2. 中文节/部分: "第一节", "第二节", "第一部分" 等
-        // 3. 英文 Part: "Part I", "Part A", "Part 1" 等
-        // 4. 听力引导语: "听下面一段对话，回答第6至第8小题。", "听下面一段独白...", "听下面5段对话..."
-        // 5. 英文引导语: "Questions 6 to 8 are based on...", "Listen to..."
-        // 6. 顶层听力总标题: "一. 听力练习", "一、听力理解"
-        let re_mat = Regex::new(concat!(
-            r"(?i)^(?:Text|Passage|Section|Conversation|Dialogue|材料|听力材料)\s*([0-9A-Za-z一二三四五六七八九十]+)?.*$|",
-            r"^第\s*[一二三四五六七八九十0-9]+\s*[节部分].*$|",
-            r"(?i)^Part\s+[A-Za-z0-9IVXLC]+.*$|",
-            r"^听(?:下面|第)\s*[0-9一二三四五六七八九十两\s]*段?\s*(?:对话|独白|录音|材料|话).*$|",
-            r"(?i)^Questions?\s+\d+\s*(?:to|-|—)\s*\d+.*$|",
-            r"^[一二三四五六七八九十]+[、.．:：\s]\s*听力.*$"
-        )).unwrap();
-
-        // 题干行，例如: "1. What is the woman doing?", "第 2 题: ...", "3、..."
-        // 要求题号后必须有标点分隔符（或为“第 N 题”），避免将年份/数量（如 "2026 年..."、"15 分钟"）误判为题号
-        let re_stem =
-            Regex::new(r"^(?:第\s*(\d+)\s*题[\.、\s\)\:\-]*|(\d+)\s*[\.、\)\:\-]+)\s*(.+)$")
-                .unwrap();
-
-        // 答案行，例如: "答案: A", "Key: B", "[答案] C", "Answer: A"
-        let re_answer =
-            Regex::new(r"(?i)^(?:【?答案】?|【?Keys?】?|【?Answers?】?)[:：\s]*([A-Ga-g])\b")
-                .unwrap();
-
-        // 解析行，例如: "解析: 女士提到了...", "Explanation: ..."
-        let re_expl =
-            Regex::new(r"(?i)^(?:【?解析】?|【?Explanation】?|【?Notes?】?)[:：\s]*(.+)$").unwrap();
-
-        // 集中答案块特征行，例如: "【参考答案】", "Keys:"
-        let re_end_answer_block =
-            Regex::new(r"(?i)^[【\[]?(?:参考答案|答案|Keys?|Answers?)[】\]]?$").unwrap();
-
-        let end_answers = Self::collect_end_answers(&lines, &re_end_answer_block);
-
-        let mut groups: Vec<(String, Vec<ExerciseQuestion>)> = Vec::new();
-        let mut cur_mat_title = String::new();
-        let mut cur_questions: Vec<ExerciseQuestion> = Vec::new();
-        let mut last_seen_q_num: Option<u32> = None;
-
-        let mut cur_q_num: Option<u32> = None;
-        let mut cur_q_stem = String::new();
-        let mut cur_q_opts: Vec<String> = Vec::new();
-        let mut cur_q_ans: Option<String> = None;
-        let mut cur_q_expl: Option<String> = None;
-
-        let flush_current_question =
-            |cur_num: &mut Option<u32>,
-             cur_stem: &mut String,
-             cur_opts: &mut Vec<String>,
-             cur_ans: &mut Option<String>,
-             cur_expl: &mut Option<String>,
-             questions: &mut Vec<ExerciseQuestion>,
-             end_ans_map: &HashMap<u32, String>,
-             last_seen_q_num: &mut Option<u32>| {
-                if let Some(num) = *cur_num {
-                    if !cur_stem.is_empty() {
-                        let mut q =
-                            ExerciseQuestion::new(num, cur_stem.trim(), std::mem::take(cur_opts));
-                        let final_ans = cur_ans.take().or_else(|| end_ans_map.get(&num).cloned());
-                        if let Some(a) = final_ans {
-                            q.answer = Some(a);
-                        }
-                        if let Some(e) = cur_expl.take() {
-                            q.explanation = Some(e.trim().to_string());
-                        }
-                        if !q.options.is_empty() {
-                            *last_seen_q_num = Some(num);
-                        }
-                        questions.push(q);
-                    }
-                }
-                *cur_num = None;
-                cur_stem.clear();
-            };
+        let rx = ParserRegexes::new();
+        let end_answers = Self::collect_end_answers(&lines, &rx.end_answer_block);
+        let mut st = TextParseState::new(mode, end_answers);
 
         for line in &lines {
-            if line.is_empty() {
-                continue;
-            }
-
-            // 遇到文末答案块标记，停止提取正文
-            if re_end_answer_block.is_match(line) {
+            if !st.process_line(line, &rx) {
                 break;
             }
-
-            // 模式截断：已解析出听力题后遇到非听力大题（如单项填空、完形填空、阅读理解）
-            if last_seen_q_num.is_some() && mode.is_non_listening_section(line) {
-                break;
-            }
-
-            // 1. 判断是否是材料分割行
-            // 条件：匹配 re_mat 且不包含题号特征，且长度不过长（<= 80 Unicode 字符，避免中文 UTF-8 字节溢出）
-            if line.chars().count() <= 80 && re_mat.is_match(line) && !re_stem.is_match(line) {
-                // 若当前已有一级节标题（如"第一节..."/"第二节..."）且尚未收集到题目，
-                // 紧随其后的总说明（如"听下面五段对话。"/"听下面几段材料。"）不覆盖节标题。
-                if cur_q_num.is_none()
-                    && cur_questions.is_empty()
-                    && !cur_mat_title.is_empty()
-                    && Self::is_section_instruction(line)
-                {
-                    continue;
-                }
-
-                flush_current_question(
-                    &mut cur_q_num,
-                    &mut cur_q_stem,
-                    &mut cur_q_opts,
-                    &mut cur_q_ans,
-                    &mut cur_q_expl,
-                    &mut cur_questions,
-                    &end_answers,
-                    &mut last_seen_q_num,
-                );
-
-                if !cur_questions.is_empty() {
-                    let title = if cur_mat_title.is_empty() {
-                        format!("材料 {}", groups.len() + 1)
-                    } else {
-                        cur_mat_title.clone()
-                    };
-                    groups.push((title, std::mem::take(&mut cur_questions)));
-                }
-                cur_mat_title = line
-                    .trim_end_matches(['。', '！', '!', '；', ';', '.'])
-                    .to_string();
-                continue;
-            }
-
-            // 2. 答案行
-            if let Some(cap) = re_answer.captures(line) {
-                if let Some(m) = cap.get(1) {
-                    cur_q_ans = Some(m.as_str().to_ascii_uppercase());
-                }
-                continue;
-            }
-
-            // 3. 解析行
-            if let Some(cap) = re_expl.captures(line) {
-                if let Some(m) = cap.get(1) {
-                    cur_q_expl = Some(m.as_str().to_string());
-                }
-                continue;
-            }
-
-            // 4. 选项行探测（支持同行多个选项 "A. ... B. ..." 或单行 "A. ..."）
-            if cur_q_num.is_some() {
-                let opts = Self::extract_options_from_line(line);
-                if !opts.is_empty() {
-                    cur_q_opts.extend(opts);
-                    continue;
-                }
-            }
-
-            // 5. 题干行
-            if let Some(cap) = re_stem.captures(line) {
-                if let (Some(num_m), Some(stem_m)) = (cap.get(1).or_else(|| cap.get(2)), cap.get(3))
-                {
-                    if let Ok(num) = num_m.as_str().parse::<u32>() {
-                        let effective_last = if cur_q_num.is_some() && !cur_q_opts.is_empty() {
-                            cur_q_num
-                        } else {
-                            last_seen_q_num
-                        };
-                        if Self::should_stop_at_question(mode, effective_last, num) {
-                            break;
-                        }
-                        // 保存上一题
-                        flush_current_question(
-                            &mut cur_q_num,
-                            &mut cur_q_stem,
-                            &mut cur_q_opts,
-                            &mut cur_q_ans,
-                            &mut cur_q_expl,
-                            &mut cur_questions,
-                            &end_answers,
-                            &mut last_seen_q_num,
-                        );
-                        cur_q_num = Some(num);
-                        cur_q_stem = stem_m.as_str().to_string();
-                    }
-                }
-                continue;
-            }
-
-            // 6. 普通正文延伸（可能是跨行的题干或跨行的解析）
-            if cur_q_num.is_some() {
-                if let Some(expl) = cur_q_expl.as_mut() {
-                    expl.push(' ');
-                    expl.push_str(line);
-                } else if cur_q_opts.is_empty() {
-                    cur_q_stem.push(' ');
-                    cur_q_stem.push_str(line);
-                }
-            }
         }
-
-        // 保存最后一题
-        flush_current_question(
-            &mut cur_q_num,
-            &mut cur_q_stem,
-            &mut cur_q_opts,
-            &mut cur_q_ans,
-            &mut cur_q_expl,
-            &mut cur_questions,
-            &end_answers,
-            &mut last_seen_q_num,
-        );
-
-        if !cur_questions.is_empty() {
-            let title = if cur_mat_title.is_empty() {
-                format!("材料 {}", groups.len() + 1)
-            } else {
-                cur_mat_title
-            };
-            groups.push((title, cur_questions));
-        }
-
-        Self::strip_leading_intro_items(&mut groups);
-
-        if groups.is_empty() {
-            return Vec::new();
-        }
-
-        let groups = mode.apply_grouping(groups, known_material_count);
-        Self::build_material_exercises(groups)
+        st.finish(known_material_count)
     }
 
     fn build_material_exercises(
@@ -530,6 +310,208 @@ fn is_invisible_format(c: char) -> bool {
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
+}
+
+struct ParserRegexes {
+    mat: Regex,
+    stem: Regex,
+    answer: Regex,
+    expl: Regex,
+    end_answer_block: Regex,
+}
+
+impl ParserRegexes {
+    fn new() -> Self {
+        Self {
+            mat: Regex::new(concat!(
+                r"(?i)^(?:Text|Passage|Section|Conversation|Dialogue|材料|听力材料)\s*([0-9A-Za-z一二三四五六七八九十]+)?.*$|",
+                r"^第\s*[一二三四五六七八九十0-9]+\s*[节部分].*$|",
+                r"(?i)^Part\s+[A-Za-z0-9IVXLC]+.*$|",
+                r"^听(?:下面|第)\s*[0-9一二三四五六七八九十两\s]*段?\s*(?:对话|独白|录音|材料|话).*$|",
+                r"(?i)^Questions?\s+\d+\s*(?:to|-|—)\s*\d+.*$|",
+                r"^[一二三四五六七八九十]+[、.．:：\s]\s*听力.*$"
+            )).unwrap(),
+            stem: Regex::new(r"^(?:第\s*(\d+)\s*题[\.、\s\)\:\-]*|(\d+)\s*[\.、\)\:\-]+)\s*(.+)$")
+                .unwrap(),
+            answer: Regex::new(r"(?i)^(?:【?答案】?|【?Keys?】?|【?Answers?】?)[:：\s]*([A-Ga-g])\b")
+                .unwrap(),
+            expl: Regex::new(r"(?i)^(?:【?解析】?|【?Explanation】?|【?Notes?】?)[:：\s]*(.+)$")
+                .unwrap(),
+            end_answer_block: Regex::new(r"(?i)^[【\[]?(?:参考答案|答案|Keys?|Answers?)[】\]]?$")
+                .unwrap(),
+        }
+    }
+}
+
+struct TextParseState {
+    mode: ExerciseMode,
+    end_answers: HashMap<u32, String>,
+    groups: Vec<(String, Vec<ExerciseQuestion>)>,
+    cur_mat_title: String,
+    cur_questions: Vec<ExerciseQuestion>,
+    last_seen_q_num: Option<u32>,
+    cur_q_num: Option<u32>,
+    cur_q_stem: String,
+    cur_q_opts: Vec<String>,
+    cur_q_ans: Option<String>,
+    cur_q_expl: Option<String>,
+}
+
+impl TextParseState {
+    fn new(mode: ExerciseMode, end_answers: HashMap<u32, String>) -> Self {
+        Self {
+            mode,
+            end_answers,
+            groups: Vec::new(),
+            cur_mat_title: String::new(),
+            cur_questions: Vec::new(),
+            last_seen_q_num: None,
+            cur_q_num: None,
+            cur_q_stem: String::new(),
+            cur_q_opts: Vec::new(),
+            cur_q_ans: None,
+            cur_q_expl: None,
+        }
+    }
+
+    fn flush_current_question(&mut self) {
+        if let Some(num) = self.cur_q_num {
+            if !self.cur_q_stem.is_empty() {
+                let mut q = ExerciseQuestion::new(
+                    num,
+                    self.cur_q_stem.trim(),
+                    std::mem::take(&mut self.cur_q_opts),
+                );
+                let final_ans = self
+                    .cur_q_ans
+                    .take()
+                    .or_else(|| self.end_answers.get(&num).cloned());
+                if let Some(a) = final_ans {
+                    q.answer = Some(a);
+                }
+                if let Some(e) = self.cur_q_expl.take() {
+                    q.explanation = Some(e.trim().to_string());
+                }
+                if !q.options.is_empty() {
+                    self.last_seen_q_num = Some(num);
+                }
+                self.cur_questions.push(q);
+            }
+        }
+        self.cur_q_num = None;
+        self.cur_q_stem.clear();
+    }
+
+    fn flush_material_group(&mut self) {
+        if !self.cur_questions.is_empty() {
+            let title = if self.cur_mat_title.is_empty() {
+                format!("材料 {}", self.groups.len() + 1)
+            } else {
+                self.cur_mat_title.clone()
+            };
+            self.groups
+                .push((title, std::mem::take(&mut self.cur_questions)));
+        }
+    }
+
+    fn handle_material_line(&mut self, line: &str) {
+        if self.cur_q_num.is_none()
+            && self.cur_questions.is_empty()
+            && !self.cur_mat_title.is_empty()
+            && ExerciseParser::is_section_instruction(line)
+        {
+            return;
+        }
+        self.flush_current_question();
+        self.flush_material_group();
+        self.cur_mat_title = line
+            .trim_end_matches(['。', '！', '!', '；', ';', '.'])
+            .to_string();
+    }
+
+    fn handle_stem_line(&mut self, cap: &regex::Captures<'_>) -> bool {
+        let Some(num_m) = cap.get(1).or_else(|| cap.get(2)) else {
+            return true;
+        };
+        let Some(stem_m) = cap.get(3) else {
+            return true;
+        };
+        let Ok(num) = num_m.as_str().parse::<u32>() else {
+            return true;
+        };
+        let effective_last = if self.cur_q_num.is_some() && !self.cur_q_opts.is_empty() {
+            self.cur_q_num
+        } else {
+            self.last_seen_q_num
+        };
+        if ExerciseParser::should_stop_at_question(self.mode, effective_last, num) {
+            return false;
+        }
+        self.flush_current_question();
+        self.cur_q_num = Some(num);
+        self.cur_q_stem = stem_m.as_str().to_string();
+        true
+    }
+
+    fn process_line(&mut self, line: &str, rx: &ParserRegexes) -> bool {
+        if line.is_empty() {
+            return true;
+        }
+        if rx.end_answer_block.is_match(line) {
+            return false;
+        }
+        if self.last_seen_q_num.is_some() && self.mode.is_non_listening_section(line) {
+            return false;
+        }
+        if line.chars().count() <= 80 && rx.mat.is_match(line) && !rx.stem.is_match(line) {
+            self.handle_material_line(line);
+            return true;
+        }
+        if let Some(m) = rx.answer.captures(line).and_then(|c| c.get(1)) {
+            self.cur_q_ans = Some(m.as_str().to_ascii_uppercase());
+            return true;
+        }
+        if let Some(m) = rx.expl.captures(line).and_then(|c| c.get(1)) {
+            self.cur_q_expl = Some(m.as_str().to_string());
+            return true;
+        }
+        if self.cur_q_num.is_some() {
+            let opts = ExerciseParser::extract_options_from_line(line);
+            if !opts.is_empty() {
+                self.cur_q_opts.extend(opts);
+                return true;
+            }
+        }
+        if let Some(cap) = rx.stem.captures(line) {
+            return self.handle_stem_line(&cap);
+        }
+        self.append_continuation(line);
+        true
+    }
+
+    fn append_continuation(&mut self, line: &str) {
+        if self.cur_q_num.is_none() {
+            return;
+        }
+        if let Some(expl) = self.cur_q_expl.as_mut() {
+            expl.push(' ');
+            expl.push_str(line);
+        } else if self.cur_q_opts.is_empty() {
+            self.cur_q_stem.push(' ');
+            self.cur_q_stem.push_str(line);
+        }
+    }
+
+    fn finish(mut self, known_material_count: usize) -> Vec<MaterialExercise> {
+        self.flush_current_question();
+        self.flush_material_group();
+        ExerciseParser::strip_leading_intro_items(&mut self.groups);
+        if self.groups.is_empty() {
+            return Vec::new();
+        }
+        let groups = self.mode.apply_grouping(self.groups, known_material_count);
+        ExerciseParser::build_material_exercises(groups)
+    }
 }
 
 #[cfg(test)]

@@ -70,6 +70,7 @@ fn batch_upsert_and_progress_saver() {
                 duration_ms: 3_000,
                 sample_rate: 44_100,
                 channels: 2,
+                title: Some("Track A".into()),
             },
             MediaUpsert {
                 path: "b.mp3".into(),
@@ -78,6 +79,7 @@ fn batch_upsert_and_progress_saver() {
                 duration_ms: 5_000,
                 sample_rate: 48_000,
                 channels: 1,
+                title: None,
             },
         ];
         s.upsert_media_batch(&items).unwrap();
@@ -90,12 +92,17 @@ fn batch_upsert_and_progress_saver() {
         let mid = s.get_media_by_path("a.mp3").unwrap().unwrap().id;
         let saver = ProgressSaver::spawn(&s).unwrap();
         saver.save(mid, 1_234, 2);
+        saver.bump_stat(mid, 1, false);
         drop(saver);
         mid
     };
 
     let s = Store::open(&path).unwrap();
     assert_eq!(s.get_progress(mid).unwrap(), Some((1_234, 2)));
+    let list = s.list_media().unwrap();
+    let a = list.iter().find(|m| m.path == "a.mp3").unwrap();
+    assert_eq!(a.filename, "Track A");
+    assert_eq!(a.plays, 1);
     drop(s);
     let _ = std::fs::remove_file(&path);
 }
@@ -368,4 +375,74 @@ fn relocated_media_reuses_id_when_old_path_missing() {
         .get_media_by_path("/new/classroom/lesson01.mp3")
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn write_back_batch_and_cache_flags() {
+    use lime_core::ExerciseQuestion;
+
+    let s = Store::open_in_memory().unwrap();
+    let id1 = s
+        .upsert_media("/nonexistent/old/lesson_a.mp3", 222, 1, 60_000, 44_100, 2)
+        .unwrap();
+    s.replace_chapters(id1, &two_materials()).unwrap();
+    s.update_chapter_range(id1, 4, 65_000, 91_000).unwrap();
+
+    let mut fresh_ch = two_materials();
+    fresh_ch[4].start_ms = 71_000;
+
+    let batch = vec![
+        TrackWriteBack {
+            media: MediaUpsert {
+                path: "/moved/lesson_a.mp3".into(),
+                size: 222,
+                mtime: 2,
+                duration_ms: 60_000,
+                sample_rate: 44_100,
+                channels: 2,
+                title: Some("Lesson A".into()),
+            },
+            chapters: fresh_ch,
+            sentences: vec![Sentence {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "hi".into(),
+                words: vec![],
+                chapter: Some(0),
+            }],
+            exercises: vec![MaterialExercise::new(
+                1,
+                "Text 1",
+                vec![ExerciseQuestion::new(1, "Q1?", vec!["A. 1".into()])],
+            )],
+        },
+        TrackWriteBack {
+            media: MediaUpsert {
+                path: "/moved/lesson_b.mp3".into(),
+                size: 333,
+                mtime: 3,
+                duration_ms: 30_000,
+                sample_rate: 44_100,
+                channels: 2,
+                title: None,
+            },
+            chapters: vec![],
+            sentences: vec![],
+            exercises: vec![],
+        },
+    ];
+    s.write_back_tracks_batch(&batch).unwrap();
+
+    let m1 = s.get_media_by_path("/moved/lesson_a.mp3").unwrap().unwrap();
+    assert_eq!(m1.id, id1);
+    let ch = s.load_chapters(id1).unwrap();
+    assert_eq!(ch[4].start_ms, 65_000, "locked chapter must be preserved");
+    assert!(s.has_analysis(id1).unwrap());
+
+    let flags = s.load_cache_flags().unwrap();
+    assert_eq!(flags.get("/moved/lesson_a.mp3"), Some(&(true, true, true)));
+    assert_eq!(
+        flags.get("/moved/lesson_b.mp3"),
+        Some(&(false, false, false))
+    );
 }

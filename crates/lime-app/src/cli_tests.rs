@@ -1,4 +1,5 @@
 use super::*;
+use lime_analyze::{detect_structure, AnalyzeParams};
 
 /// 流式导出 16 kHz 转写输入：采样率/时长正确（内存不随音频时长增长）。
 #[test]

@@ -478,6 +478,46 @@ fn snap_to_silence(t: u64, structure: &Structure, radius_ms: u64) -> u64 {
         .unwrap_or(t)
 }
 
+fn resolve_material_title(
+    m_idx: usize,
+    start: u64,
+    end: u64,
+    snap_ms: u64,
+    anchors: &[Anchor],
+) -> String {
+    if m_idx == 0 {
+        return lime_core::INTRO_TITLE.to_string();
+    }
+    anchors
+        .iter()
+        .filter(|a| a.time_ms >= start && a.time_ms < end + snap_ms)
+        .find_map(|a| a.title_hint())
+        .unwrap_or_else(|| format!("材料 {}", m_idx + 1))
+}
+
+fn collect_question_bounds(
+    start: u64,
+    end: u64,
+    structure: &Structure,
+    anchors: &[Anchor],
+    snap_ms: u64,
+) -> Vec<u64> {
+    let mut q_bounds: Vec<u64> = structure
+        .gaps
+        .iter()
+        .filter(|g| g.kind == GapKind::Question && g.end_ms > start && g.start_ms < end)
+        .map(|g| g.end_ms.min(end))
+        .collect();
+    for a in anchors.iter().filter(|a| a.is_question_boundary()) {
+        if a.time_ms > start && a.time_ms < end {
+            q_bounds.push(snap_to_silence(a.time_ms, structure, snap_ms));
+        }
+    }
+    q_bounds.sort_unstable();
+    q_bounds.dedup();
+    q_bounds
+}
+
 /// 由结构 + 叮咚 + 锚点构建两级章节（**材料级**为主，题级按 `gap_question_s` 细分）。
 pub fn build_chapters(
     structure: &Structure,
@@ -487,8 +527,6 @@ pub fn build_chapters(
 ) -> Vec<Chapter> {
     let boundaries = collect_boundaries(structure, chimes, params);
     let snap_ms = (params.snap_s * 1000.0) as u64;
-
-    // 材料区间：以分界点为界，首尾由实际语音裁掉空白
     let first_speech = structure.speech.first().map(|s| s.0).unwrap_or(0);
     let last_speech = structure
         .speech
@@ -496,76 +534,43 @@ pub fn build_chapters(
         .map(|s| s.1)
         .unwrap_or(structure.duration_ms);
 
-    let mut ranges: Vec<(u64, u64, f32, bool, bool)> = Vec::new();
+    let mut ranges: Vec<(u64, u64, f32, bool)> = Vec::new();
     let mut cursor = first_speech;
     for b in &boundaries {
         let end = b.content_end_ms.max(cursor);
         if end > cursor {
-            ranges.push((cursor, end, b.confidence, b.from_gap, b.from_chime));
+            ranges.push((cursor, end, b.confidence, b.from_chime));
         }
         cursor = b.next_start_ms.max(cursor);
     }
     if last_speech > cursor {
-        ranges.push((cursor, last_speech, 0.9, false, false));
+        ranges.push((cursor, last_speech, 0.9, false));
     }
 
     let mut out = Vec::new();
-    for (m_idx, (start, end, conf, from_gap, from_chime)) in ranges.iter().enumerate() {
+    for (m_idx, &(start, end, conf, from_chime)) in ranges.iter().enumerate() {
         let mat_idx = out.len();
-        // 首份材料按产品口径就是「引言」（开考提示/试音/说明段），不参与材料编号；
-        // 其余材料保留 `材料 N` 自动名，由 `normalize_chapters` 统一顺延编号。
-        let auto_title = if m_idx == 0 {
-            lime_core::INTRO_TITLE.to_string()
-        } else {
-            format!("材料 {}", m_idx + 1)
-        };
-        let mat_title = if m_idx == 0 {
-            auto_title
-        } else {
-            anchors
-                .iter()
-                .filter(|a| a.time_ms >= *start && a.time_ms < end + snap_ms)
-                .find_map(|a| a.title_hint())
-                .unwrap_or(auto_title)
-        };
         out.push(Chapter {
-            seq: out.len() as u32,
+            seq: mat_idx as u32,
             level: ChapterLevel::Material,
             parent: None,
             ordinal: m_idx as u32 + 1,
-            start_ms: *start,
-            end_ms: *end,
-            title: mat_title,
-            source: if *from_chime {
+            start_ms: start,
+            end_ms: end,
+            title: resolve_material_title(m_idx, start, end, snap_ms, anchors),
+            source: if from_chime {
                 ChapterSource::Asr
             } else {
                 ChapterSource::Structure
             },
-            confidence: *conf,
+            confidence: conf,
             locked: false,
         });
-        let _ = from_gap;
-
-        // 材料内的题边界：2 s ≤ 间隙 < 8 s（你选定的口径）
-        let mut q_bounds: Vec<u64> = structure
-            .gaps
-            .iter()
-            .filter(|g| g.kind == GapKind::Question && g.end_ms > *start && g.start_ms < *end)
-            .map(|g| g.end_ms.min(*end))
-            .collect();
-        for a in anchors.iter().filter(|a| a.is_question_boundary()) {
-            if a.time_ms > *start && a.time_ms < *end {
-                q_bounds.push(snap_to_silence(a.time_ms, structure, snap_ms));
-            }
-        }
-        q_bounds.sort_unstable();
-        q_bounds.dedup();
-
-        let mut prev = *start;
+        let q_bounds = collect_question_bounds(start, end, structure, anchors, snap_ms);
+        let mut prev = start;
         let mut ordinal = 0u32;
         for b in q_bounds {
-            // 退化分段不入列：并进上一题（见 `MIN_QUESTION_MS`）
-            if b <= prev + MIN_QUESTION_MS || *end <= b + MIN_QUESTION_MS {
+            if b <= prev + MIN_QUESTION_MS || end <= b + MIN_QUESTION_MS {
                 continue;
             }
             ordinal += 1;
@@ -584,14 +589,14 @@ pub fn build_chapters(
             prev = b;
         }
         ordinal += 1;
-        if *end > prev {
+        if end > prev {
             out.push(Chapter {
                 seq: out.len() as u32,
                 level: ChapterLevel::Question,
                 parent: Some(mat_idx),
                 ordinal,
                 start_ms: prev,
-                end_ms: *end,
+                end_ms: end,
                 title: format!("第 {} 遍", ordinal),
                 source: ChapterSource::Structure,
                 confidence: 0.7,

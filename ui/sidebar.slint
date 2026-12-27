@@ -1,0 +1,428 @@
+import { ListView } from "std-widgets.slint";
+import { Theme, Ri, MediaRow, ChapterRow } from "theme.slint";
+import { RiButton, RiIcon, NavItem } from "components.slint";
+
+export component SidebarNav inherits Rectangle {
+    in property <bool> rail-compact: false;
+    in property <bool> compact-window: false;
+    in-out property <bool> nav-collapsed: false;
+    in-out property <bool> show-bench-modal: false;
+    in-out property <int> main-tab: 0;
+    in property <bool> has-exercises: false;
+    in property <bool> show-dict-modal: false;
+    in property <int> update-state: 0;
+
+    callback open-file();
+    callback open-folder();
+    callback open-exercise-modal();
+    callback open-dict-modal();
+    callback open-bench-modal();
+    callback open-about-modal();
+
+    width: root.rail-compact ? 64px : 204px;
+    background: Theme.bg-card;
+    border-width: 1px;
+    border-color: Theme.border-light;
+    animate width { duration: 180ms; easing: ease-out; }
+
+    VerticalLayout {
+        padding: root.rail-compact ? 10px : 14px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            height: 44px;
+            spacing: 8px;
+            alignment: root.rail-compact ? center : start;
+            cross-axis-alignment: center;
+
+            Image {
+                source: @image-url("assets/logo.png");
+                width: 28px; height: 28px; image-fit: contain;
+            }
+            if !root.rail-compact : Text {
+                text: "limelisten";
+                color: Theme.text-title;
+                font-size: 16px;
+                font-weight: 800;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if !root.compact-window : Rectangle {
+                width: 26px; height: 26px; border-radius: 6px;
+                background: fold-touch.has-hover ? Theme.bg-hover : transparent;
+                RiIcon {
+                    icon: root.rail-compact ? Ri.menu-unfold : Ri.menu-fold;
+                    icon-size: 15px;
+                    icon-color: Theme.text-muted;
+                }
+                fold-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.nav-collapsed = !root.nav-collapsed; }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.border-light; }
+        Rectangle { height: 4px; }
+
+        if !root.rail-compact : Text {
+            text: "学习视图";
+            color: Theme.text-muted;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        NavItem {
+            icon: Ri.captions;
+            label: "逐词字幕";
+            active: !root.show-bench-modal && root.main-tab == 0;
+            compact: root.rail-compact;
+            clicked => { root.show-bench-modal = false; root.main-tab = 0; }
+        }
+        NavItem {
+            icon: Ri.survey;
+            label: "听力试题";
+            badge: root.has-exercises ? "已导" : "";
+            active: !root.show-bench-modal && root.main-tab == 1;
+            compact: root.rail-compact;
+            clicked => { root.show-bench-modal = false; root.main-tab = 1; }
+        }
+        NavItem {
+            icon: Ri.layout-column;
+            label: "题文对照";
+            active: !root.show-bench-modal && root.main-tab == 2;
+            compact: root.rail-compact;
+            clicked => { root.show-bench-modal = false; root.main-tab = 2; }
+        }
+        NavItem {
+            icon: Ri.voiceprint;
+            label: "单词带读";
+            active: !root.show-bench-modal && root.main-tab == 3;
+            compact: root.rail-compact;
+            clicked => { root.show-bench-modal = false; root.main-tab = 3; }
+        }
+
+        Rectangle { height: 8px; }
+        if !root.rail-compact : Text {
+            text: "资源与题库";
+            color: Theme.text-muted;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        NavItem {
+            icon: Ri.folder-open;
+            label: "打开音频…";
+            compact: root.rail-compact;
+            clicked => { root.open-file(); }
+        }
+        NavItem {
+            icon: Ri.folder-add;
+            label: "扫描文件夹…";
+            compact: root.rail-compact;
+            clicked => { root.open-folder(); }
+        }
+        NavItem {
+            icon: Ri.add;
+            label: "导入题目…";
+            compact: root.rail-compact;
+            clicked => { root.open-exercise-modal(); }
+        }
+        NavItem {
+            icon: Ri.file-sub;
+            label: "离线词典";
+            active: root.show-dict-modal;
+            compact: root.rail-compact;
+            clicked => { root.open-dict-modal(); }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+        Rectangle { height: 1px; background: Theme.border-light; }
+        Rectangle { height: 4px; }
+
+        NavItem {
+            icon: Ri.settings;
+            label: "系统设置";
+            active: root.show-bench-modal;
+            compact: root.rail-compact;
+            clicked => { root.open-bench-modal(); }
+        }
+        NavItem {
+            icon: Ri.info;
+            label: "关于与更新";
+            badge: root.update-state == 2 ? "新" : "";
+            compact: root.rail-compact;
+            clicked => { root.open-about-modal(); }
+        }
+    }
+}
+
+export component ContextDrawer inherits Rectangle {
+    in property <bool> compact-window: false;
+    in property <bool> compact-toolbar: false;
+    in-out property <int> sidebar-tab: 0;
+    in property <[ChapterRow]> chapters: [];
+    in property <int> chapter-total: 0;
+    in property <int> current: -1;
+    in property <string> chime-info: "";
+    in-out property <bool> fine-tune-expanded: false;
+    in property <[MediaRow]> media-list: [];
+    in property <int> current-media-idx: -1;
+
+    callback select-chapter(int);
+    callback toggle-chapter-collapse(int);
+    callback adjust-chapter(float, bool);
+    callback preview-boundary();
+    callback split-current-chapter();
+    callback merge-next-chapter();
+    callback select-media(int);
+
+    width: root.compact-window ? 236px : (root.compact-toolbar ? 268px : 310px);
+    background: Theme.bg-card;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-light;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        Rectangle {
+            height: 34px;
+            border-radius: 8px;
+            background: Theme.bg-subtle;
+            HorizontalLayout {
+                padding: 3px; spacing: 3px;
+                Rectangle {
+                    horizontal-stretch: 1; border-radius: 6px;
+                    background: root.sidebar-tab == 0 ? Theme.bg-card : transparent;
+                    HorizontalLayout {
+                        alignment: center; spacing: 5px;
+                        RiIcon { icon: Ri.tab-chapter; icon-size: 13px; icon-color: root.sidebar-tab == 0 ? Theme.primary : Theme.text-muted; }
+                        Text {
+                            text: root.chapters.length == root.chapter-total ? "章节 (" + root.chapter-total + ")" : "章节 (" + root.chapters.length + "/" + root.chapter-total + ")";
+                            color: root.sidebar-tab == 0 ? Theme.primary-text : Theme.text-secondary;
+                            font-size: 12px; font-weight: root.sidebar-tab == 0 ? 700 : 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.sidebar-tab = 0; } }
+                }
+                Rectangle {
+                    horizontal-stretch: 1; border-radius: 6px;
+                    background: root.sidebar-tab == 1 ? Theme.bg-card : transparent;
+                    HorizontalLayout {
+                        alignment: center; spacing: 5px;
+                        RiIcon { icon: Ri.tab-media; icon-size: 13px; icon-color: root.sidebar-tab == 1 ? Theme.primary : Theme.text-muted; }
+                        Text {
+                            text: "媒体库 (" + root.media-list.length + ")";
+                            color: root.sidebar-tab == 1 ? Theme.primary-text : Theme.text-secondary;
+                            font-size: 12px; font-weight: root.sidebar-tab == 1 ? 700 : 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.sidebar-tab = 1; } }
+                }
+            }
+        }
+
+        if root.sidebar-tab == 0 && root.chime-info != "" : Text {
+            text: root.chime-info;
+            color: Theme.text-muted;
+            font-size: 11px;
+            height: 14px;
+            overflow: elide;
+        }
+
+        if root.sidebar-tab == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+            ListView {
+                vertical-stretch: 1;
+                for row in root.chapters : Rectangle {
+                    width: parent.width;
+                    height: row.level == 0 ? 40px : 34px;
+                    background: row.chapter-index == root.current ? Theme.primary-soft : (row-touch.has-hover ? Theme.bg-subtle : transparent);
+                    border-radius: 8px;
+                    animate background { duration: 120ms; easing: ease-out; }
+
+                    row-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-chapter(row.chapter-index); }
+                    }
+
+                    if row.level == 1 : Rectangle {
+                        x: 14px; y: 6px; width: 2px; height: parent.height - 12px; border-radius: 1px;
+                        background: row.chapter-index == root.current ? Theme.primary : Theme.border-normal;
+                    }
+
+                    HorizontalLayout {
+                        width: 100%;
+                        padding-left: row.level == 0 ? 8px : 24px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        cross-axis-alignment: center;
+
+                        if row.level == 0 : Rectangle {
+                            width: 20px; height: 20px; border-radius: 4px;
+                            background: arrow-touch.has-hover ? Theme.bg-hover : transparent;
+                            RiIcon {
+                                icon: row.collapsed ? Ri.arrow-right-s : Ri.arrow-down-s;
+                                icon-size: 14px; icon-color: Theme.text-secondary;
+                            }
+                            arrow-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-chapter-collapse(row.chapter-index); }
+                            }
+                        }
+                        if row.locked : RiIcon { icon: Ri.lock; icon-size: 12px; icon-color: Theme.amber-text; }
+                        if row.level == 0 : RiIcon {
+                            icon: Ri.tab-chapter; icon-size: 13px;
+                            icon-color: row.chapter-index == root.current ? Theme.primary : Theme.text-secondary;
+                        }
+                        Text {
+                            text: row.title;
+                            color: row.low-confidence ? Theme.amber-text : (row.chapter-index == root.current ? Theme.primary-text : (row.level == 0 ? Theme.text-title : Theme.text-main));
+                            font-weight: (row.level == 0 || row.chapter-index == root.current) ? 700 : 400;
+                            font-size: row.level == 0 ? 13px : 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        if row.sub-count > 0 : Rectangle {
+                            height: 18px; border-radius: 9px; background: Theme.primary-soft;
+                            HorizontalLayout {
+                                padding-left: 6px; padding-right: 6px; alignment: center;
+                                Text { text: row.sub-count + " 题"; color: Theme.primary-text; font-size: 10px; font-weight: 600; vertical-alignment: center; }
+                            }
+                        }
+                        Text {
+                            text: row.time-range;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
+
+            if root.current >= 0 : Rectangle {
+                height: root.fine-tune-expanded ? 136px : 34px;
+                background: Theme.bg-subtle;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border-light;
+                clip: true;
+                animate height { duration: 160ms; easing: ease-out; }
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    Rectangle {
+                        height: 18px;
+                        HorizontalLayout {
+                            width: 100%; height: 100%;
+                            spacing: 6px;
+                            cross-axis-alignment: center;
+                            RiIcon { icon: Ri.tools; icon-size: 13px; icon-color: Theme.text-secondary; }
+                            Text {
+                                text: "章节微调 (第 " + (root.current + 1) + " 项)";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            RiIcon {
+                                icon: root.fine-tune-expanded ? Ri.arrow-down-s : Ri.arrow-up-s;
+                                icon-size: 14px;
+                                icon-color: Theme.text-muted;
+                            }
+                        }
+                        TouchArea {
+                            width: 100%; height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => { root.fine-tune-expanded = !root.fine-tune-expanded; }
+                        }
+                    }
+                    if root.fine-tune-expanded : HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: "起点:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; width: 32px; }
+                        RiButton { text: "-0.5s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(-0.5, true); } }
+                        RiButton { text: "-0.1s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(-0.1, true); } }
+                        RiButton { text: "+0.1s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(0.1, true); } }
+                        RiButton { text: "+0.5s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(0.5, true); } }
+                    }
+                    if root.fine-tune-expanded : HorizontalLayout {
+                        spacing: 4px;
+                        Text { text: "终点:"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; width: 32px; }
+                        RiButton { text: "-0.5s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(-0.5, false); } }
+                        RiButton { text: "-0.1s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(-0.1, false); } }
+                        RiButton { text: "+0.1s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(0.1, false); } }
+                        RiButton { text: "+0.5s"; btn-height: 24px; h-pad: 4px; horizontal-stretch: 1; clicked => { root.adjust-chapter(0.5, false); } }
+                    }
+                    if root.fine-tune-expanded : HorizontalLayout {
+                        spacing: 4px;
+                        RiButton { icon: Ri.headphone; text: "试听"; btn-height: 26px; h-pad: 6px; horizontal-stretch: 1; clicked => { root.preview-boundary(); } }
+                        RiButton { icon: Ri.split; text: "拆分"; btn-height: 26px; h-pad: 6px; horizontal-stretch: 1; clicked => { root.split-current-chapter(); } }
+                        RiButton { icon: Ri.merge; text: "合并"; btn-height: 26px; h-pad: 6px; horizontal-stretch: 1; clicked => { root.merge-next-chapter(); } }
+                    }
+                }
+            }
+        }
+
+        if root.sidebar-tab == 1 : ListView {
+            vertical-stretch: 1;
+            for m[i] in root.media-list : Rectangle {
+                width: parent.width;
+                height: 58px;
+                background: i == root.current-media-idx ? Theme.primary-soft : (media-touch.has-hover ? Theme.bg-subtle : transparent);
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: i == root.current-media-idx ? Theme.primary-border : transparent;
+                animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: m.title;
+                            color: i == root.current-media-idx ? Theme.primary-text : Theme.text-title;
+                            font-size: 12px;
+                            font-weight: i == root.current-media-idx ? 700 : 500;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: 3px; alignment: center;
+                            if m.is-analyzed : RiIcon { icon: Ri.check; icon-size: 11px; icon-color: Theme.success-text; }
+                            Text {
+                                text: m.is-analyzed ? "已缓存" : "待切分";
+                                color: m.is-analyzed ? Theme.success-text : Theme.text-muted;
+                                font-size: 10px; font-weight: 600; vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px; cross-axis-alignment: center;
+                        Text { text: m.duration-str; color: Theme.text-muted; font-size: 10px; }
+                        Rectangle {
+                            horizontal-stretch: 1; height: 4px; background: Theme.border-light; border-radius: 2px;
+                            Rectangle {
+                                x: 0px; width: parent.width * m.progress-ratio; height: 4px;
+                                background: Theme.primary; border-radius: 2px;
+                                animate width { duration: 250ms; easing: ease-out; }
+                            }
+                        }
+                    }
+                }
+                media-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-media(i); }
+                }
+            }
+        }
+    }
+}

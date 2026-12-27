@@ -4,7 +4,7 @@
 
 use realfft::{RealFftPlanner, RealToComplex};
 use std::f32::consts::PI;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const FFT_SIZE: usize = 512;
 const NUM_MEL_BANDS: usize = 16;
@@ -31,6 +31,38 @@ fn real_fft_512_plan() -> &'static Arc<dyn RealToComplex<f32>> {
     PLAN.get_or_init(|| RealFftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE))
 }
 
+struct AcousticTables {
+    hann: Vec<f32>,
+    mel_fb: Vec<Vec<(usize, f32)>>,
+}
+
+type AcousticTableCache = Mutex<Vec<((u32, usize), Arc<AcousticTables>)>>;
+
+fn acoustic_tables_for(sample_rate: u32, frame_len: usize) -> Arc<AcousticTables> {
+    static TABLES: OnceLock<AcousticTableCache> = OnceLock::new();
+    let cache = TABLES.get_or_init(|| Mutex::new(Vec::new()));
+    let key = (sample_rate, frame_len);
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, tables)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(tables);
+        }
+    }
+    let tables = Arc::new(AcousticTables {
+        hann: hann_window(frame_len),
+        mel_fb: build_mel_filterbank(sample_rate, FFT_SIZE, NUM_MEL_BANDS),
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&tables)));
+    }
+    tables
+}
+
 /// 从单声道 PCM 样本提取裁剪静音并经过 CMVN 与 L2 归一化的 Log-Mel 特征序列。
 pub fn extract_log_mel(samples: &[f32], sample_rate: u32) -> LogMelSequence {
     if samples.is_empty() || sample_rate == 0 {
@@ -47,8 +79,9 @@ pub fn extract_log_mel(samples: &[f32], sample_rate: u32) -> LogMelSequence {
     }
 
     let r2c = real_fft_512_plan();
-    let hann = hann_window(frame_len);
-    let mel_fb = build_mel_filterbank(sample_rate, FFT_SIZE, NUM_MEL_BANDS);
+    let tables = acoustic_tables_for(sample_rate, frame_len);
+    let hann = &tables.hann;
+    let mel_fb = &tables.mel_fb;
     let total_frames = (samples.len() - frame_len) / hop_len + 1;
 
     let mut raw_feats = Vec::with_capacity(total_frames);

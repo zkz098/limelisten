@@ -1,0 +1,230 @@
+import { ScrollView, LineEdit, TextEdit } from "std-widgets.slint";
+import { Theme, Ri, BatchPaperOption } from "theme.slint";
+import { RiButton, RiIcon } from "components.slint";
+
+export component BatchPaperPickerOverlay inherits Rectangle {
+    in property <int> picker-row-index: -1;
+    in property <string> picker-audio-title: "";
+    in property <[BatchPaperOption]> picker-options: [];
+    in property <length> container-width: 960px;
+
+    callback close-picker();
+    callback select-paper(int, int);
+
+    x: 0px; y: 0px; width: 100%; height: 100%;
+    background: Theme.bg-overlay;
+    TouchArea { clicked => { root.close-picker(); } }
+
+    Rectangle {
+        width: min(460px, parent.width - 48px);
+        height: min(440px, parent.height - 64px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+        clip: true;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "为「" + root.picker-audio-title + "」选择试卷";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text-title;
+                    overflow: elide;
+                }
+                Rectangle {
+                    width: 24px; height: 24px; border-radius: 12px;
+                    background: close-pk.has-hover ? Theme.bg-hover : transparent;
+                    RiIcon { icon: Ri.close; icon-size: 14px; icon-color: Theme.text-muted; }
+                    close-pk := TouchArea { mouse-cursor: pointer; clicked => { root.close-picker(); } }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border-light; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: min(460px, root.container-width - 48px) - 34px;
+                    spacing: 4px;
+                    for opt in root.picker-options : Rectangle {
+                        height: 36px;
+                        border-radius: 7px;
+                        background: opt.selected ? Theme.primary-soft : (opt-ta.has-hover ? Theme.bg-hover : transparent);
+                        border-width: opt.selected ? 1px : 0px;
+                        border-color: Theme.primary-border;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: opt.title;
+                                font-size: 12px;
+                                font-weight: opt.selected ? 600 : 400;
+                                color: opt.selected ? Theme.primary-text : (opt.paper-idx < 0 ? Theme.text-muted : Theme.text-main);
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            if opt.used-count > 0 && opt.paper-idx >= 0 : Rectangle {
+                                height: 20px;
+                                border-radius: 4px;
+                                background: Theme.bg-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-light;
+                                HorizontalLayout {
+                                    padding-left: 6px; padding-right: 6px; alignment: center;
+                                    Text {
+                                        text: "已用 " + opt.used-count;
+                                        font-size: 10px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            if opt.selected : RiIcon { icon: Ri.check; icon-size: 14px; icon-color: Theme.primary; }
+                        }
+                        opt-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-paper(root.picker-row-index, opt.paper-idx); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component BatchRenameOverlay inherits Rectangle {
+    in-out property <int> rename-row-index: -1;
+    in-out property <string> rename-text: "";
+
+    callback rename-row(int, string);
+
+    x: 0px; y: 0px; width: 100%; height: 100%;
+    background: Theme.bg-overlay;
+    TouchArea { clicked => { root.rename-row-index = -1; } }
+
+    Rectangle {
+        width: min(420px, parent.width - 48px);
+        height: 146px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text { text: "修改课包轨标题"; font-size: 14px; font-weight: 700; color: Theme.text-title; }
+            LineEdit {
+                text <=> root.rename-text;
+                placeholder-text: "输入在合集课包中显示的轨名称";
+                accepted => {
+                    root.rename-row(root.rename-row-index, root.rename-text);
+                    root.rename-row-index = -1;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                RiButton { text: "取消"; btn-height: 30px; clicked => { root.rename-row-index = -1; } }
+                RiButton {
+                    text: "确定";
+                    primary: true;
+                    btn-height: 30px;
+                    clicked => {
+                        root.rename-row(root.rename-row-index, root.rename-text);
+                        root.rename-row-index = -1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component BatchPreviewOverlay inherits Rectangle {
+    in property <string> preview-title: "";
+    in property <bool> preview-loading: false;
+    in property <string> preview-text: "";
+
+    callback close-preview();
+
+    x: 0px; y: 0px; width: 100%; height: 100%;
+    background: Theme.bg-overlay;
+    TouchArea { clicked => { root.close-preview(); } }
+
+    Rectangle {
+        width: min(640px, parent.width - 48px);
+        height: min(480px, parent.height - 64px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.bg-card;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-normal;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                cross-axis-alignment: center;
+                RiIcon { icon: Ri.survey; icon-size: 16px; icon-color: Theme.primary; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "试卷预览 · " + root.preview-title;
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text-title;
+                    overflow: elide;
+                }
+                Rectangle {
+                    width: 24px; height: 24px; border-radius: 12px;
+                    background: close-pv.has-hover ? Theme.bg-hover : transparent;
+                    RiIcon { icon: Ri.close; icon-size: 14px; icon-color: Theme.text-muted; }
+                    close-pv := TouchArea { mouse-cursor: pointer; clicked => { root.close-preview(); } }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border-light; }
+
+            if root.preview-loading : Rectangle {
+                vertical-stretch: 1;
+                Text {
+                    text: "正在 OCR 识别该套试卷（首次识别完成后会缓存到磁盘）…";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.preview-loading : TextEdit {
+                vertical-stretch: 1;
+                text: root.preview-text;
+                read-only: true;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                RiButton { text: "关闭"; btn-height: 30px; clicked => { root.close-preview(); } }
+            }
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 fn write_test_wav(path: &Path, sr: u32, secs: u32) {
     let samples: Vec<f32> = (0..sr as usize * secs as usize)

@@ -238,6 +238,64 @@ fn median_of_with_scratch(v: &[f32], scratch: &mut Vec<f32>) -> f32 {
     *med
 }
 
+struct BandContext<'a> {
+    env: &'a [f32],
+    dt_ms: f32,
+    rms: &'a [f32],
+    rms_hop_ms: f32,
+    params: &'a ChimeParams,
+    require_pre_silence: bool,
+}
+
+fn validate_band_candidate(ctx: &BandContext<'_>, i: usize, lim: usize) -> Option<(f32, f32)> {
+    let BandContext {
+        env,
+        dt_ms,
+        rms,
+        rms_hop_ms,
+        params,
+        require_pre_silence,
+    } = *ctx;
+    let seg = &env[i..lim];
+    let peak = seg.iter().copied().fold(f32::MIN, f32::max);
+    let pk_i = seg.iter().position(|v| *v == peak).unwrap_or(0);
+    let post = &seg[pk_i..];
+    let no_re = post.iter().all(|v| *v <= peak + params.no_rerise_db);
+    let drop = peak - post.last().copied().unwrap_or(peak);
+    if !no_re || drop < params.decay_drop_db {
+        return None;
+    }
+    let t_ms = i as f32 * dt_ms;
+    let peak_t_ms = (i + pk_i) as f32 * dt_ms;
+    let pc = (((peak_t_ms - 40.0).max(0.0) / rms_hop_ms) as usize).min(rms.len());
+    let pd = (((peak_t_ms + 200.0) / rms_hop_ms) as usize).min(rms.len());
+    let peak_rms = window_max_rms(rms, pc, pd);
+    if peak < peak_rms + params.tonality_db {
+        return None;
+    }
+    if require_pre_silence {
+        let a = (((t_ms - params.pre_silence_s * 1000.0) / rms_hop_ms).max(0.0)) as usize;
+        let b = (((t_ms - params.pre_exclude_ms) / rms_hop_ms).max(0.0) as usize).min(rms.len());
+        let pre_max = if b > a {
+            rms[a..b].iter().copied().fold(f32::MIN, f32::max)
+        } else {
+            99.0
+        };
+        if pre_max > params.pre_silence_db || pre_max > peak_rms - params.pre_relative_db {
+            return None;
+        }
+    }
+    Some((t_ms, peak))
+}
+
+fn window_max_rms(rms: &[f32], start: usize, end: usize) -> f32 {
+    if end > start {
+        rms[start..end].iter().copied().fold(f32::MIN, f32::max)
+    } else {
+        -200.0
+    }
+}
+
 /// 在一个频带上找"起振 + 高于局部中位 + 单调衰减 [+ 前面静音]"的事件。
 /// 返回 (时间 ms, 峰值 dB)，供检测器与参数面板调试用。
 pub fn detect_band(
@@ -251,61 +309,33 @@ pub fn detect_band(
     if env.is_empty() {
         return Vec::new();
     }
-    let dt_ms = env_ms;
-    let rw = ((params.rise_ms / dt_ms).round() as usize).max(1);
-    let mw = ((params.median_win_s * 1000.0 / dt_ms).round() as usize).max(1);
-    let dw = ((params.decay_win_s * 1000.0 / dt_ms).round() as usize).max(1);
+    let rw = ((params.rise_ms / env_ms).round() as usize).max(1);
+    let mw = ((params.median_win_s * 1000.0 / env_ms).round() as usize).max(1);
+    let dw = ((params.decay_win_s * 1000.0 / env_ms).round() as usize).max(1);
     let mut out = Vec::new();
     let mut median_scratch = Vec::new();
+    let ctx = BandContext {
+        env,
+        dt_ms: env_ms,
+        rms,
+        rms_hop_ms,
+        params,
+        require_pre_silence,
+    };
     let mut i = rw;
     while i < env.len() {
-        if env[i] - env[i - rw] >= params.rise_db {
-            let lo = i.saturating_sub(mw);
-            let hi = (i + mw).min(env.len());
-            if env[i] - median_of_with_scratch(&env[lo..hi], &mut median_scratch)
-                >= params.over_median_db
-            {
-                let lim = (i + dw).min(env.len());
-                let seg = &env[i..lim];
-                let peak = seg.iter().copied().fold(f32::MIN, f32::max);
-                let pk_i = seg.iter().position(|v| *v == peak).unwrap_or(0);
-                let post = &seg[pk_i..];
-                let no_re = post.iter().all(|v| *v <= peak + params.no_rerise_db);
-                let drop = peak - post.last().copied().unwrap_or(peak);
-                let t_ms = i as f32 * dt_ms;
-                // 带内峰值的绝对时刻：衰减窗最长 1.2 s，里面可能跟过后出现的另一个
-                // 宽带瞬态（如朗读第二遍的起振）；音调纯度必须拿“峰值处”的宽带对比，
-                // 不能拿起振处的宽带。
-                let peak_t_ms = (i + pk_i) as f32 * dt_ms;
-                let pc = (((peak_t_ms - 40.0).max(0.0) / rms_hop_ms) as usize).min(rms.len());
-                let pd = (((peak_t_ms + 200.0) / rms_hop_ms) as usize).min(rms.len());
-                let peak_rms = if pd > pc {
-                    rms[pc..pd].iter().copied().fold(f32::MIN, f32::max)
-                } else {
-                    -200.0
-                };
-                // 音调纯度：真叮咚是近纯音，带内峰值 ≈ 同时刻宽带；语音/噪声起振是宽带的，
-                // 带内比宽带低 10–22 dB（见模块头 §5）。
-                let tonal_ok = peak >= peak_rms + params.tonality_db;
-                let pre_ok = if require_pre_silence {
-                    let a =
-                        (((t_ms - params.pre_silence_s * 1000.0) / rms_hop_ms).max(0.0)) as usize;
-                    let b = (((t_ms - params.pre_exclude_ms) / rms_hop_ms).max(0.0) as usize)
-                        .min(rms.len());
-                    let pre_max = if b > a {
-                        rms[a..b].iter().copied().fold(f32::MIN, f32::max)
-                    } else {
-                        99.0
-                    };
-                    pre_max <= params.pre_silence_db && pre_max <= peak_rms - params.pre_relative_db
-                } else {
-                    true
-                };
-                if no_re && drop >= params.decay_drop_db && pre_ok && tonal_ok {
-                    out.push((t_ms, peak));
-                    i = lim;
-                    continue;
-                }
+        let rose = env[i] - env[i - rw] >= params.rise_db;
+        let lo = i.saturating_sub(mw);
+        let hi = (i + mw).min(env.len());
+        let above_med = rose
+            && env[i] - median_of_with_scratch(&env[lo..hi], &mut median_scratch)
+                >= params.over_median_db;
+        if above_med {
+            let lim = (i + dw).min(env.len());
+            if let Some(hit) = validate_band_candidate(&ctx, i, lim) {
+                out.push(hit);
+                i = lim;
+                continue;
             }
         }
         i += 1;
