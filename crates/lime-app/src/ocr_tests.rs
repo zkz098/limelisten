@@ -181,6 +181,41 @@ fn rec_batch_align_width_preserves_short_headers_and_aligns_8px() {
 }
 
 #[test]
+fn argmax_f32_matches_scalar_across_lengths_ties_and_negatives() {
+    let scalar = |row: &[f32]| -> (usize, f32) {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        (best_idx, best_val)
+    };
+
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 100] {
+        let neg: Vec<f32> = (0..len).map(|i| -100.0 + (i as f32) * 0.5).collect();
+        assert_eq!(preprocess::argmax_f32(&neg), scalar(&neg), "neg len={len}");
+
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                let mut v = vec![-5.0f32; len];
+                v[pos] = 3.25;
+                if pos + 3 < len {
+                    v[pos + 3] = 3.25; // tie: must return earliest index
+                }
+                assert_eq!(
+                    preprocess::argmax_f32(&v),
+                    scalar(&v),
+                    "tie len={len} pos={pos}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn ocr_model_tier_and_hybrid_resolution() {
     use crate::paths::OcrModelTier;
     use crate::pdf_import::resolve_ocr_tiers_from_spec;

@@ -124,6 +124,42 @@ pub(super) fn join_page_lines(rows: &[Vec<TextBox>], row_texts: &[Vec<String>]) 
     lines.join("\n")
 }
 
+pub(super) fn argmax_f32(row: &[f32]) -> (usize, f32) {
+    let mut best_vals = [f32::NEG_INFINITY; 8];
+    let mut best_idxs = [0u32; 8];
+    let (chunks, remainder) = row.as_chunks::<8>();
+    let rem_base = row.len() - remainder.len();
+
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let base = (ci * 8) as u32;
+        for k in 0..8 {
+            let v = chunk[k];
+            if v > best_vals[k] {
+                best_vals[k] = v;
+                best_idxs[k] = base + k as u32;
+            }
+        }
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for k in 0..8 {
+        let idx = best_idxs[k] as usize;
+        let v = best_vals[k];
+        if v > best_val || (v == best_val && idx < best_idx) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    for (k, &v) in remainder.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = rem_base + k;
+        }
+    }
+    (best_idx, best_val)
+}
+
 pub(super) fn ctc_greedy_decode(
     data: &[f32],
     steps: usize,
@@ -137,14 +173,7 @@ pub(super) fn ctc_greedy_decode(
 
     for t in 0..steps {
         let row = &data[t * classes..(t + 1) * classes];
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (c, &v) in row.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_idx = c;
-            }
-        }
+        let (best_idx, best_val) = argmax_f32(row);
         if best_idx != 0 && best_idx != prev_idx {
             if let Some(ch) = vocab.get(best_idx) {
                 text.push_str(ch);

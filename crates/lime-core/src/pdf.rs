@@ -53,16 +53,16 @@ pub fn extract_pdf_jpeg_spans(bytes: &[u8]) -> Result<Vec<PdfPageSpan>, PdfError
             continue;
         };
 
-        let Some(end_rel) = find_bytes(&bytes[data_start..], b"endstream") else {
+        let dict = dict_start.map(|d_start| &bytes[d_start..stream_kw]);
+        let Some(end_pos) = find_stream_end(bytes, dict, data_start) else {
             break;
         };
-        let mut data_end = data_start + end_rel;
-        pos = data_end + b"endstream".len();
+        let mut data_end = end_pos;
+        pos = end_pos + b"endstream".len();
 
-        let Some(d_start) = dict_start else {
+        let Some(dict) = dict else {
             continue;
         };
-        let dict = &bytes[d_start..stream_kw];
         if !is_jpeg_image_dict(dict) {
             continue;
         }
@@ -103,6 +103,26 @@ pub fn extract_pdf_jpegs(bytes: &[u8]) -> Result<Vec<PdfPageImage>, PdfError> {
             jpeg: bytes[s.range].to_vec(),
         })
         .collect())
+}
+
+fn find_stream_end(bytes: &[u8], dict: Option<&[u8]>, data_start: usize) -> Option<usize> {
+    if let Some(d) = dict {
+        if let Some(len) = parse_pdf_uint(d, b"/Length") {
+            if let Some(base) = data_start.checked_add(len as usize) {
+                if base <= bytes.len() {
+                    let mut p = base;
+                    let limit = (base + 4).min(bytes.len());
+                    while p < limit && matches!(bytes[p], b'\r' | b'\n') {
+                        p += 1;
+                    }
+                    if bytes[p..].starts_with(b"endstream") {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    find_bytes(&bytes[data_start..], b"endstream").map(|rel| data_start + rel)
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -184,5 +204,39 @@ mod tests {
         assert_eq!(spans[0].width, 2116);
         assert_eq!(spans[0].height, 3504);
         assert_eq!(&pdf[spans[0].range.clone()], pages[0].jpeg.as_slice());
+    }
+
+    #[test]
+    fn length_fast_skip_handles_embedded_endstream_and_fallbacks() {
+        // 1) Direct /Length skips literal "endstream" inside the stream payload
+        let payload = b"\xFF\xD8abcendstreamxyz\xFF\xD9";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 800 /Height 600 /Filter /DCTDecode /Length ");
+        pdf.extend_from_slice(payload.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let spans = extract_pdf_jpeg_spans(&pdf).expect("direct length");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&pdf[spans[0].range.clone()], payload.as_slice());
+
+        // 2) Indirect /Length falls back to scanning for endstream
+        let payload2 = b"\xFF\xD8\x11\x22\x33\xFF\xD9";
+        let mut pdf2 = Vec::new();
+        pdf2.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 800 /Height 600 /Filter /DCTDecode /Length 9 0 R >>\nstream\n");
+        pdf2.extend_from_slice(payload2);
+        pdf2.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let spans2 = extract_pdf_jpeg_spans(&pdf2).expect("indirect length fallback");
+        assert_eq!(spans2.len(), 1);
+        assert_eq!(&pdf2[spans2[0].range.clone()], payload2.as_slice());
+
+        // 3) Mismatched /Length falls back to scanning for endstream
+        let mut pdf3 = Vec::new();
+        pdf3.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 800 /Height 600 /Filter /DCTDecode /Length 2 >>\nstream\n");
+        pdf3.extend_from_slice(payload2);
+        pdf3.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let spans3 = extract_pdf_jpeg_spans(&pdf3).expect("mismatched length fallback");
+        assert_eq!(spans3.len(), 1);
+        assert_eq!(&pdf3[spans3[0].range.clone()], payload2.as_slice());
     }
 }
