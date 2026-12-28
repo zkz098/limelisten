@@ -82,7 +82,7 @@ fn parse_standalone_set_num(norm: &str) -> Option<usize> {
 }
 
 pub(super) fn is_exam_title_line(norm: &str) -> bool {
-    norm.contains("高考英语听力模拟试题") || norm.contains("英语听力模拟试题")
+    norm.contains("听力模拟试题")
 }
 
 fn extract_set_num_from_exam_line(norm: &str) -> Option<usize> {
@@ -195,16 +195,42 @@ fn push_paper_section<'a>(
 
 /// 根据每页轻量扫描得到的标题候选，构建整本 PDF 的试卷目录（含 0-based 页码范围）。
 pub fn build_pdf_catalog(pages_hits: &[Vec<PageHeaderHit>]) -> Vec<PdfPaperEntry> {
+    let sorted_pages: Vec<Vec<&PageHeaderHit>> = pages_hits
+        .iter()
+        .map(|hits| {
+            let mut sorted: Vec<&PageHeaderHit> = hits.iter().collect();
+            sorted.sort_by(|a, b| a.y_ratio.total_cmp(&b.y_ratio));
+            sorted
+        })
+        .collect();
+
+    let raw_explicit: Vec<Option<usize>> = sorted_pages
+        .iter()
+        .filter_map(|sorted| {
+            find_exam_title_hit(sorted).map(|hit| extract_page_explicit_set(sorted, hit))
+        })
+        .collect();
+    let resolved_sets = resolve_exam_set_numbers(&raw_explicit);
+
     let mut entries: Vec<PdfPaperEntry> = Vec::new();
     let mut cur_set: Option<usize> = None;
     let mut next_auto_set = 1usize;
+    let mut exam_ord = 0usize;
 
-    for (page_idx, hits) in pages_hits.iter().enumerate() {
-        let mut sorted: Vec<&PageHeaderHit> = hits.iter().collect();
-        sorted.sort_by(|a, b| a.y_ratio.total_cmp(&b.y_ratio));
-        let exam_y = detect_page_exam_set(&sorted, &mut cur_set, &mut next_auto_set);
+    for (page_idx, sorted) in sorted_pages.iter().enumerate() {
+        let exam_hit = find_exam_title_hit(sorted);
+        let exam_y = if let Some(hit) = exam_hit {
+            let explicit = resolved_sets.get(exam_ord).copied().flatten();
+            exam_ord += 1;
+            let n = explicit.unwrap_or(next_auto_set);
+            cur_set = Some(n);
+            next_auto_set = n + 1;
+            Some(hit.y_ratio)
+        } else {
+            None
+        };
         append_page_catalog_entries(
-            &sorted,
+            sorted,
             page_idx,
             exam_y,
             &mut cur_set,
@@ -218,6 +244,78 @@ pub fn build_pdf_catalog(pages_hits: &[Vec<PageHeaderHit>]) -> Vec<PdfPaperEntry
     }
     finalize_catalog_titles(&mut entries);
     entries
+}
+
+fn find_exam_title_hit<'a>(sorted_hits: &[&'a PageHeaderHit]) -> Option<&'a PageHeaderHit> {
+    sorted_hits
+        .iter()
+        .copied()
+        .find(|h| is_exam_title_line(&normalize_fullwidth_ascii(h.text.trim())))
+}
+
+fn extract_page_explicit_set(
+    sorted_hits: &[&PageHeaderHit],
+    exam_hit: &PageHeaderHit,
+) -> Option<usize> {
+    let norm = normalize_fullwidth_ascii(exam_hit.text.trim());
+    extract_set_num_from_exam_line(&norm).or_else(|| {
+        sorted_hits
+            .iter()
+            .filter(|h| h.y_ratio < 0.25)
+            .find_map(|h| parse_standalone_set_num(&normalize_fullwidth_ascii(h.text.trim())))
+    })
+}
+
+fn resolve_exam_set_numbers(raw_explicit: &[Option<usize>]) -> Vec<Option<usize>> {
+    let mut votes: HashMap<usize, usize> = HashMap::new();
+    let mut total_valid_votes = 0usize;
+    for (ord, &maybe_num) in raw_explicit.iter().enumerate() {
+        if let Some(num) = maybe_num {
+            if num > ord {
+                *votes.entry(num - ord).or_insert(0) += 1;
+                total_valid_votes += 1;
+            }
+        }
+    }
+
+    let mut best: Option<(usize, usize)> = None;
+    let mut tied = false;
+    for (base, count) in votes {
+        match best {
+            None => {
+                best = Some((base, count));
+                tied = false;
+            }
+            Some((_, best_count)) if count > best_count => {
+                best = Some((base, count));
+                tied = false;
+            }
+            Some((_, best_count)) if count == best_count => {
+                tied = true;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((best_base, best_votes)) = best {
+        let use_consensus = (best_votes >= 2 && !tied) || total_valid_votes == 1;
+        if use_consensus {
+            return (0..raw_explicit.len())
+                .map(|ord| Some(best_base + ord))
+                .collect();
+        }
+    }
+    raw_explicit.to_vec()
+}
+
+fn parse_exam_top_paper_marker(sorted: &[&PageHeaderHit], exam_y: f32) -> Option<String> {
+    sorted.iter().find_map(|h| {
+        if h.y_ratio <= exam_y || h.y_ratio >= exam_y + 0.12 {
+            return None;
+        }
+        let norm = normalize_fullwidth_ascii(h.text.trim());
+        (norm.starts_with("试卷") && norm.chars().count() <= 4).then(|| "试卷A".to_string())
+    })
 }
 
 fn append_page_catalog_entries(
@@ -250,8 +348,25 @@ fn append_page_catalog_entries(
             paper_marker: marker,
         });
     }
-    if !had_marker && exam_y.is_none() {
-        append_numbered_mock_entries(sorted, page_idx, cur_set, next_auto_set, entries);
+    if !had_marker {
+        if let Some(marker) = exam_y.and_then(|ey| parse_exam_top_paper_marker(sorted, ey)) {
+            close_prev_catalog_entry(entries, page_idx, true);
+            let match_key = match *cur_set {
+                Some(n) => format!("模拟试题{n} {marker}"),
+                None => marker.clone(),
+            };
+            entries.push(PdfPaperEntry {
+                title: String::new(),
+                match_key,
+                start_page: page_idx,
+                end_page: page_idx,
+                paper_marker: marker,
+            });
+            return;
+        }
+        if exam_y.is_none() {
+            append_numbered_mock_entries(sorted, page_idx, cur_set, next_auto_set, entries);
+        }
     }
 }
 
@@ -284,27 +399,6 @@ fn append_numbered_mock_entries(
             paper_marker: marker,
         });
     }
-}
-
-fn detect_page_exam_set(
-    sorted_hits: &[&PageHeaderHit],
-    cur_set: &mut Option<usize>,
-    next_auto_set: &mut usize,
-) -> Option<f32> {
-    let exam_hit = sorted_hits
-        .iter()
-        .find(|h| is_exam_title_line(&normalize_fullwidth_ascii(h.text.trim())))?;
-    let norm = normalize_fullwidth_ascii(exam_hit.text.trim());
-    let explicit = extract_set_num_from_exam_line(&norm).or_else(|| {
-        sorted_hits
-            .iter()
-            .filter(|h| h.y_ratio < 0.25)
-            .find_map(|h| parse_standalone_set_num(&normalize_fullwidth_ascii(h.text.trim())))
-    });
-    let n = explicit.unwrap_or(*next_auto_set);
-    *cur_set = Some(n);
-    *next_auto_set = n + 1;
-    Some(exam_hit.y_ratio)
 }
 
 fn close_prev_catalog_entry(entries: &mut [PdfPaperEntry], page_idx: usize, starts_near_top: bool) {

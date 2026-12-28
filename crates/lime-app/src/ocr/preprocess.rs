@@ -266,14 +266,14 @@ pub(super) fn db_postprocess(prob: &[f32], w: usize, h: usize) -> Vec<TextBox> {
             if !dilated[start] || visited[start] {
                 continue;
             }
-            let (min_x, min_y, max_x, max_y) =
-                bfs_component(&dilated, &mut visited, &mut queue, w, h, sx, sy);
+            let (min_x, min_y, max_x, max_y, core_mean) =
+                bfs_component(&dilated, prob, &mut visited, &mut queue, w, h, sx, sy);
             let bw = (max_x - min_x + 1) as f32;
             let bh = (max_y - min_y + 1) as f32;
             if bw < 3.0 || bh < 3.0 {
                 continue;
             }
-            if box_mean_score(prob, w, min_x, min_y, max_x, max_y) < DET_BOX_THRESH {
+            if core_mean < DET_BOX_THRESH {
                 continue;
             }
             let offset = (bw * bh * DET_UNCLIP_RATIO) / (2.0 * (bw + bh));
@@ -306,25 +306,35 @@ fn dilate_prob_map(prob: &[f32], w: usize, h: usize) -> Vec<bool> {
     dilated
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bfs_component(
     dilated: &[bool],
+    prob: &[f32],
     visited: &mut [bool],
     queue: &mut VecDeque<(usize, usize)>,
     w: usize,
     h: usize,
     sx: usize,
     sy: usize,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize, f32) {
     queue.clear();
     visited[sy * w + sx] = true;
     queue.push_back((sx, sy));
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (sx, sy, sx, sy);
+    let mut core_sum = 0.0f32;
+    let mut core_cnt = 0usize;
 
     while let Some((cx, cy)) = queue.pop_front() {
         min_x = min_x.min(cx);
         min_y = min_y.min(cy);
         max_x = max_x.max(cx);
         max_y = max_y.max(cy);
+
+        let p = prob[cy * w + cx];
+        if p > DET_THRESH {
+            core_sum += p;
+            core_cnt += 1;
+        }
 
         let neighbors = [
             (cx > 0).then(|| (cx - 1, cy)),
@@ -340,26 +350,8 @@ fn bfs_component(
             }
         }
     }
-    (min_x, min_y, max_x, max_y)
-}
-
-fn box_mean_score(
-    prob: &[f32],
-    w: usize,
-    min_x: usize,
-    min_y: usize,
-    max_x: usize,
-    max_y: usize,
-) -> f32 {
-    let mut sum = 0.0f32;
-    let mut cnt = 0usize;
-    for yy in min_y..=max_y {
-        for &p in &prob[yy * w + min_x..=yy * w + max_x] {
-            sum += p;
-            cnt += 1;
-        }
-    }
-    sum / cnt.max(1) as f32
+    let core_mean = core_sum / core_cnt.max(1) as f32;
+    (min_x, min_y, max_x, max_y, core_mean)
 }
 
 pub(super) fn group_boxes_into_rows(mut boxes: Vec<TextBox>) -> Vec<Vec<TextBox>> {

@@ -70,7 +70,7 @@ pub(super) fn read_cached_catalog(
     total_pages: usize,
     on_status: &mut impl FnMut(&str),
 ) -> Option<Vec<PdfPaperEntry>> {
-    let cache_path = pdf_ocr_cache_dir().join(format!("catalog_v2_{}_{fp}.json", tier.id()));
+    let cache_path = pdf_ocr_cache_dir().join(format!("catalog_v3_{}_{fp}.json", tier.id()));
     let raw = std::fs::read_to_string(&cache_path).ok()?;
     let cached = serde_json::from_str::<CatalogCache>(&raw).ok()?;
     if cached.total_pages == total_pages && !cached.entries.is_empty() {
@@ -89,7 +89,7 @@ pub(super) fn write_cached_catalog(
     if entries.is_empty() {
         return;
     }
-    let cache_path = pdf_ocr_cache_dir().join(format!("catalog_v2_{}_{fp}.json", tier.id()));
+    let cache_path = pdf_ocr_cache_dir().join(format!("catalog_v3_{}_{fp}.json", tier.id()));
     let payload = CatalogCache {
         total_pages,
         entries: entries.to_vec(),

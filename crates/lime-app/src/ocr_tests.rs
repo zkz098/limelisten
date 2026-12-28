@@ -286,11 +286,7 @@ fn real_pdf_progressive_catalog_when_present() {
         for entry in rd.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with("catalog_v1_")
-                || s.starts_with("page_v1_")
-                || s.starts_with("catalog_v2_")
-                || s.starts_with("page_v2_")
-            {
+            if s.starts_with("catalog_v") || s.starts_with("page_v") {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -606,4 +602,58 @@ fn bench_ocr_pipeline_breakdown_when_present() {
         .expect("pipe body");
     let pipe_s = t_pipe.elapsed().as_secs_f64();
     eprintln!("[bench:pipe_36p] elapsed={pipe_s:.3}s");
+}
+
+#[test]
+fn real_pdf_10_to_18_catalog_when_present() {
+    use lime_core::exercise_ocr::{match_audios_to_papers, MatchConfidence};
+
+    let pdf_path = Path::new("../../听力宝典10-18 试题.pdf");
+    if !pdf_path.is_file() {
+        return;
+    }
+
+    let pdf_cache_dir = crate::paths::cache_dir().join("pdf_ocr");
+    if let Ok(rd) = std::fs::read_dir(&pdf_cache_dir) {
+        for entry in rd.flatten() {
+            let s = entry.file_name().to_string_lossy().to_string();
+            if s.starts_with("catalog_v") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (entries, total_pages) =
+        crate::pdf_import::scan_pdf_catalog_for_batch(pdf_path, &cancel, |_, _| {})
+            .expect("scan 10-18 catalog");
+    assert_eq!(total_pages, 27);
+    assert_eq!(entries.len(), 18, "entries: {entries:?}");
+    assert_eq!(entries[0].match_key, "模拟试题10 试卷A");
+    assert_eq!((entries[0].start_page, entries[0].end_page), (0, 1));
+    assert_eq!(entries[1].match_key, "模拟试题10 试卷B");
+    assert_eq!(entries[16].match_key, "模拟试题18 试卷A");
+    assert_eq!(entries[17].match_key, "模拟试题18 试卷B");
+
+    let audio_names: Vec<String> = (10..=18)
+        .flat_map(|n| {
+            [
+                format!("模拟试题{n} 试卷A.mp3"),
+                format!("模拟试题{n} 试卷B.mp3"),
+            ]
+        })
+        .collect();
+    let audio_refs: Vec<&str> = audio_names.iter().map(|s| s.as_str()).collect();
+    let paper_keys: Vec<&str> = entries.iter().map(|e| e.match_key.as_str()).collect();
+    let matches = match_audios_to_papers(&audio_refs, &paper_keys);
+    assert_eq!(matches.len(), 18);
+    for (i, m) in matches.iter().enumerate() {
+        assert_eq!(m.paper_idx, Some(i), "audio {}", audio_names[i]);
+        assert_eq!(
+            m.confidence,
+            MatchConfidence::High,
+            "audio {} match={m:?}",
+            audio_names[i]
+        );
+    }
 }

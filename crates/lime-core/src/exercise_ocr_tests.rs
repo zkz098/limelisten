@@ -291,3 +291,72 @@ fn batch_match_supports_generic_numbered_names() {
     assert_eq!(matches[1].paper_idx, Some(2));
     assert_eq!(matches[2].paper_idx, Some(0));
 }
+
+#[test]
+fn catalog_resolves_offset_set_numbers_consensus_and_garbled_markers() {
+    let h = |text: &str, y_ratio: f32| PageHeaderHit {
+        text: text.to_string(),
+        y_ratio,
+    };
+
+    // 10..=18 with missing badges (11, 16), one outlier (17 -> 7),
+    // Traditional Chinese title (語), and garbled top marker (试卷會).
+    let mut pages = Vec::new();
+    let specs: &[(Option<&str>, &str, &str)] = &[
+        (Some("10"), "高考英语听力模拟试题", "试卷A"),
+        (None, "高考英语听力模拟试题", "试卷A"),
+        (Some("12"), "高考英语听力模拟试题", "试卷A"),
+        (Some("13"), "高考英语听力模拟试题", "试卷A"),
+        (Some("14"), "高考英语听力模拟试题", "试卷A"),
+        (Some("15"), "高考英语听力模拟试题", "试卷A"),
+        (None, "高考英语听力模拟试题", "试卷A"),
+        (Some("7"), "高考英語听力模拟试题", "试卷A"),
+        (Some("18"), "高考英语听力模拟试题", "试卷會"),
+    ];
+    for &(badge, title, marker) in specs {
+        let mut p1 = vec![h(title, 0.10), h(marker, 0.15)];
+        if let Some(b) = badge {
+            p1.insert(0, h(b, 0.08));
+        }
+        pages.push(p1);
+        pages.push(vec![h("试卷B", 0.50)]);
+        pages.push(vec![h("宝典", 0.03)]);
+    }
+    let catalog = build_pdf_catalog(&pages);
+    assert_eq!(catalog.len(), 18);
+    for idx in 0..9 {
+        let set_num = 10 + idx;
+        assert_eq!(
+            catalog[idx * 2].match_key,
+            format!("模拟试题{set_num} 试卷A")
+        );
+        assert_eq!(
+            catalog[idx * 2 + 1].match_key,
+            format!("模拟试题{set_num} 试卷B")
+        );
+    }
+
+    // Non-consecutive explicit sets [1, 3, 5] must be preserved as-is.
+    let sparse_pages = vec![
+        vec![
+            h("1", 0.08),
+            h("高考英语听力模拟试题", 0.12),
+            h("试卷A", 0.16),
+        ],
+        vec![
+            h("3", 0.08),
+            h("高考英语听力模拟试题", 0.12),
+            h("试卷A", 0.16),
+        ],
+        vec![
+            h("5", 0.08),
+            h("高考英语听力模拟试题", 0.12),
+            h("试卷A", 0.16),
+        ],
+    ];
+    let sparse_catalog = build_pdf_catalog(&sparse_pages);
+    assert_eq!(sparse_catalog.len(), 3);
+    assert_eq!(sparse_catalog[0].match_key, "模拟试题1 试卷A");
+    assert_eq!(sparse_catalog[1].match_key, "模拟试题3 试卷A");
+    assert_eq!(sparse_catalog[2].match_key, "模拟试题5 试卷A");
+}
