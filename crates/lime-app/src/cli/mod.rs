@@ -35,7 +35,7 @@ pub fn asr_params_fingerprint() -> Option<String> {
 pub fn asr_model_label() -> String {
     paths::default_model()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "whisper".into())
+        .unwrap_or_else(|| "parakeet-tdt".into())
 }
 
 /// 把句子归属到“题”级章节（没有题级则归属材料级）

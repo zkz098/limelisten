@@ -212,94 +212,37 @@ pub fn assertions(core: &AnalysisCore, params: &AnalyzeParams) -> AssertReport {
     AssertReport { pass, lines }
 }
 
-/// 只跑 ASR 链路（不启 GUI）：打印前 N 句 + 吸附前后对比
+/// 只跑 ASR 链路（不启 GUI）：打印 Parakeet-TDT 转写指标与前 N 句
 pub fn cmd_transcribe(file: &str, show: usize) -> Result<()> {
     let mut core = analyze_and_export_wav(Path::new(file), |m| eprintln!("[analysis] {m}"))?;
     let t0 = std::time::Instant::now();
     let tr = transcribe(&core, Arc::new(AtomicBool::new(false)), |m, p| {
         eprintln!("[asr {:.0}%] {m}", p * 100.0)
     })?;
+    let elapsed = t0.elapsed();
+    let dur_s = core.info.duration_ms as f64 / 1000.0;
+    let rtf = if dur_s > 0.0 {
+        elapsed.as_secs_f64() / dur_s
+    } else {
+        0.0
+    };
     println!(
-        "转写完成：{} 原始词 → {} 吸附词 → {} 句，地标对数 {}，用时 {:?}",
+        "转写完成（Parakeet-TDT）：时长={dur_s:.1}s，用时={elapsed:?}，RTF={rtf:.3}，{} 词 → {} 句",
         tr.raw_words.len(),
-        tr.words.len(),
-        tr.sentences.len(),
-        tr.landmarks.len(),
-        t0.elapsed()
+        tr.sentences.len()
     );
     if let Some(fp) = asr_fingerprint() {
         println!("转写管线指纹：{fp}");
     }
-    println!("\n=== 地标诊断 ===");
-    println!(
-        "{}",
-        lime_analyze::snap::landmark_diagnosis(&tr.raw_words, &core.structure, &core.chimes)
-    );
-    if !tr.landmarks.is_empty() {
-        println!("\n=== 地标配对（念白 Text-N ↔ 叮咚）===");
-        for (w, r) in tr.landmarks.iter().take(12) {
-            println!("   whisper {:>9} ms  ↔  真实 {:>9} ms", w, r);
-        }
-    }
-    println!("\n=== 吸附前 vs 吸附后（前 12 个词）===");
-    for (raw, sn) in tr.raw_words.iter().zip(tr.words.iter()).take(12) {
+    println!("\n=== 前 12 个词 ===");
+    for w in tr.raw_words.iter().take(12) {
         println!(
-            "  {:>9} → {:>9} ms  {:.1}s→{:.1}s  {:?}",
-            raw.start_ms,
-            sn.start_ms,
-            raw.start_ms as f64 / 1000.0,
-            sn.start_ms as f64 / 1000.0,
-            raw.text.trim()
+            "  {:>9} – {:>9} ms  {:?}",
+            w.start_ms,
+            w.end_ms,
+            w.text.trim()
         );
     }
-
-    let mk = |m| lime_analyze::snap::snap_by_mode(&tr.raw_words, &core.structure, m);
-    let by_index = mk(lime_analyze::snap::SnapMode::Index);
-    let by_ratio = mk(lime_analyze::snap::SnapMode::Ratio);
-    let by_affine = mk(lime_analyze::snap::SnapMode::Affine);
-    let by_landmark = &tr.words;
-    if let Some(f) = lime_analyze::snap::fit_affine(&tr.raw_words, &core.structure) {
-        println!(
-            "\n仿射拟合: t_real = {:.0} ms + {:.4} × t_whisper  （k→1 表示 Whisper 时间轴几乎无需拉伸）",
-            f.a_ms, f.k
-        );
-    }
-    println!("\n=== 吸附策略对比（只列带 text/one/two/three 的词）===");
-    println!(
-        "   {:>12} {:>8} {:>9} {:>9} {:>9} {:>9}   text",
-        "raw(ms)", "(s)", "index", "ratio", "affine", "地标"
-    );
-    let mut shown = 0;
-    for i in 0..tr.raw_words.len() {
-        let raw = &tr.raw_words[i];
-        let l = raw.text.to_ascii_lowercase();
-        if !(l.contains("text") || l.contains("one") || l.contains("two") || l.contains("three")) {
-            continue;
-        }
-        println!(
-            "   {:>12} {:>8.1} {:>9} {:>9} {:>9} {:>9}   {}",
-            raw.start_ms,
-            raw.start_ms as f64 / 1000.0,
-            by_index[i].start_ms,
-            by_ratio[i].start_ms,
-            by_affine[i].start_ms,
-            by_landmark[i].start_ms,
-            raw.text.trim()
-        );
-        shown += 1;
-        if shown >= 14 {
-            break;
-        }
-    }
-    println!(
-        "\n（本文件强叮咚时刻(ms)：{:?}）",
-        core.chimes
-            .iter()
-            .filter(|c| c.confidence >= 0.35)
-            .map(|c| c.ding_ms)
-            .take(8)
-            .collect::<Vec<_>>()
-    );
     println!("\n=== 句子（前 {show} 句）===");
     let merged = lime_analyze::merge_repeated_materials_with(
         &core.chapters,

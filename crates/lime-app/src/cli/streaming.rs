@@ -1,4 +1,4 @@
-//! 单遍流式音频切分、16 kHz 重采样缓存导出与 Whisper 逐词转写。
+//! 单遍流式音频切分、16 kHz 重采样缓存导出与 Parakeet-TDT 逐词转写。
 
 use crate::paths;
 use anyhow::{anyhow, Result};
@@ -6,7 +6,7 @@ use lime_analyze::{
     build_chapters, detect_chimes_from_envelopes, detect_structure, AnalyzeParams,
     BandEnvelopeAccumulator, Chime, EnvelopeAccumulator, Structure,
 };
-use lime_asr::{group_sentences, WhisperCli};
+use lime_asr::{group_sentences, ParakeetTdt};
 use lime_audio::resample::LinearResampler;
 use lime_audio::AudioInfo;
 use lime_core::{Chapter, Sentence, Word};
@@ -326,29 +326,35 @@ pub fn transcribe(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(&str, f32),
 ) -> Result<Transcript> {
-    let exe = paths::find_whisper_exe().ok_or_else(|| {
-        anyhow!("找不到 whisper-cli.exe（可在 GUI「测速与模型」里一键下载，或放到 tools/whisper/<cuda|blas>/Release/）")
+    lime_asr::check_vc_redist_x64()
+        .map_err(|m| anyhow!("{m}。请访问 {} 下载安装后重试。", lime_asr::VC_REDIST_URL))?;
+    let model_dir = paths::default_model().ok_or_else(|| {
+        anyhow!("找不到 Parakeet-TDT 模型（可在 GUI「系统设置 → 模型与测速」一键下载）")
     })?;
-    let model =
-        paths::default_model().ok_or_else(|| anyhow!("找不到 ggml 模型（请放到 models/ 目录）"))?;
 
-    let key = paths::cache_key(&core.path);
     let wav = wav_16k_path(&core.path);
     if !wav.is_file() {
         progress("导出 16 kHz 音频…", 0.02);
         export_16k_wav(&core.path, &wav)?;
     }
 
-    progress("Whisper 转写中…", 0.05);
-    let cli = WhisperCli::new(exe, model);
-    let out_base = paths::cache_dir().join(format!("{key}.asr"));
-    let raw_words = cli.transcribe_words(&wav, &out_base, cancel, |p| {
-        progress("Whisper 转写中…", 0.05 + p * 0.9);
+    progress("Parakeet-TDT 转写中…", 0.05);
+    let engine = ParakeetTdt::new(model_dir);
+    let raw_words = engine.transcribe_wav(&wav, cancel, |p| {
+        progress("Parakeet-TDT 转写中…", 0.05 + p * 0.9);
     })?;
 
-    progress("吸附时间戳…", 0.96);
+    Ok(build_transcript(core, raw_words, &mut progress))
+}
+
+fn build_transcript(
+    core: &AnalysisCore,
+    raw_words: Vec<Word>,
+    progress: &mut impl FnMut(&str, f32),
+) -> Transcript {
+    // Parakeet-TDT 词级时间戳已足够精准，直接使用原始时间戳（避免 Whisper 全局仿射拟合误拉伸前导中文）。
     let landmarks = lime_analyze::snap::landmark_pairs(&raw_words, &core.structure, &core.chimes);
-    let words = lime_analyze::snap::snap_with_landmarks(&raw_words, &core.structure, &core.chimes);
+    let words = raw_words.clone();
 
     progress("重组句子…", 0.98);
     let groups = group_sentences(&words, 0.4, 12, 8_000);
@@ -377,10 +383,10 @@ pub fn transcribe(
         })
         .collect();
 
-    Ok(Transcript {
+    Transcript {
         raw_words,
         words,
         sentences,
         landmarks,
-    })
+    }
 }

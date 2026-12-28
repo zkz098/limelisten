@@ -72,17 +72,6 @@ enum Msg {
         success: bool,
         msg: String,
     },
-    WhisperDownloadProgress {
-        id: String,
-        progress: f32,
-        status_text: String,
-    },
-    WhisperDownloadDone {
-        #[allow(dead_code)]
-        id: String,
-        success: bool,
-        msg: String,
-    },
     FolderScanned(Vec<scan::ScannedAudio>),
     PdfEvent(crate::pdf_import::PdfUiEvent),
     BatchPack(crate::batch_pack::BatchPackEvent),
@@ -109,10 +98,8 @@ struct GuiState {
     last_progress_save: std::time::Instant,
     bench_results: HashMap<String, (String, bool)>,
     downloading_spec: Option<(String, f32, String)>,
-    whisper_downloading: Option<(String, f32, String)>,
     collapsed_materials: HashMap<u32, bool>,
     is_downloading: Arc<AtomicBool>,
-    is_downloading_cli: Arc<AtomicBool>,
     is_benchmarking: Arc<AtomicBool>,
     exercises: Vec<MaterialExercise>,
     user_answers: HashMap<u32, String>,
@@ -121,7 +108,6 @@ struct GuiState {
     active_question_num: Option<u32>,
     manual_exercise_sync_mat: Option<u32>,
     progress_saver: Option<ProgressSaver>,
-    whisper_check: Option<(PathBuf, Option<std::time::SystemTime>, Result<(), String>)>,
     ocr_papers: Vec<(String, String)>,
     pdf_catalog: Option<(PathBuf, Vec<lime_core::exercise_ocr::PdfPaperEntry>)>,
     pdf_bg_cancel: Option<Arc<AtomicBool>>,
@@ -148,10 +134,8 @@ impl Default for GuiState {
             last_progress_save: std::time::Instant::now(),
             bench_results: HashMap::new(),
             downloading_spec: None,
-            whisper_downloading: None,
             collapsed_materials: HashMap::new(),
             is_downloading: Arc::new(AtomicBool::new(false)),
-            is_downloading_cli: Arc::new(AtomicBool::new(false)),
             is_benchmarking: Arc::new(AtomicBool::new(false)),
             exercises: Vec::new(),
             user_answers: HashMap::new(),
@@ -160,7 +144,6 @@ impl Default for GuiState {
             active_question_num: None,
             manual_exercise_sync_mat: None,
             progress_saver: None,
-            whisper_check: None,
             ocr_papers: Vec::new(),
             pdf_catalog: None,
             pdf_bg_cancel: None,
@@ -217,7 +200,7 @@ pub fn run_with(open: Option<PathBuf>) -> anyhow::Result<()> {
 
     loader::refresh_media_list(&ui, &store.borrow(), &mut state.borrow_mut());
     bench::refresh_bench_models_ui(&ui, &state.borrow());
-    bench::refresh_whisper_ui(&ui, &mut state.borrow_mut());
+    bench::refresh_asr_engine_ui(&ui);
 
     if let Some(path) = open {
         loader::load_or_analyze_media(path, &ui, &state, &store, &tx, &last_sentence);
@@ -282,11 +265,15 @@ pub fn file_label(p: &Path) -> String {
 }
 
 pub fn tool_info() -> String {
-    match (paths::find_whisper_exe(), paths::default_model()) {
-        (Some(e), Some(m)) => format!("whisper: {}\nmodel:   {}", e.display(), m.display()),
-        (None, _) => "未找到 whisper-cli.exe".into(),
-        (_, None) => "未找到 ggml 模型".into(),
-    }
+    let vc = match lime_asr::check_vc_redist_x64() {
+        Ok(()) => "vc++ x64: ok".to_string(),
+        Err(m) => format!("vc++ x64: {m} ({})", lime_asr::VC_REDIST_URL),
+    };
+    let model = match paths::default_model() {
+        Some(d) => format!("parakeet: {}", d.display()),
+        None => "parakeet: 未检测到模型目录（请下载到 models/parakeet-tdt-v2-int8）".into(),
+    };
+    format!("{vc}\n{model}")
 }
 
 fn wire_about_modal(ui: &MainWindow) {

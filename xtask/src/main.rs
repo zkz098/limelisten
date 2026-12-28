@@ -100,7 +100,6 @@ fn package_dist(raw_args: &[String]) {
     let dist_root = Path::new("target").join("dist");
     let pkg_dir = dist_root.join(&pkg_name);
     let _ = fs::remove_dir_all(&pkg_dir);
-    fs::create_dir_all(pkg_dir.join("tools").join("whisper")).expect("创建 tools/whisper 失败");
     fs::create_dir_all(pkg_dir.join("models")).expect("创建 models 失败");
     fs::create_dir_all(pkg_dir.join("data")).expect("创建 data 失败");
 
@@ -127,8 +126,8 @@ fn package_dist(raw_args: &[String]) {
 ====================
 1. 运行可执行程序即可直接启动 LimeListen。
    （若老显卡或低功耗一体机启动黑屏，请设置环境变量 SLINT_BACKEND=winit-software 后启动）
-2. Whisper 转写引擎、语音模型与本地 TTS 语音包可在软件「系统设置」中一键下载。
-3. 使用语音转写、PDF 扫描题 OCR 或本地单词带读功能时，需确保系统已安装
+2. Parakeet-TDT 转写引擎已内置，语音模型（INT8）与本地 TTS 语音包可在软件「系统设置」中一键下载。
+3. 使用内置语音转写（ONNX Runtime）时，需确保系统已安装
    Microsoft Visual C++ 2015-2022 运行库 (x64)：
    官方下载地址：https://aka.ms/vs/17/release/vc_redist.x64.exe
 4. 所有运行数据、库索引与模型将保存在本软件同级目录下，不污染系统盘。

@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Ri, WhisperBuildRow, ModelBenchmarkRow } from "theme.slint";
+import { Theme, Ri, ModelBenchmarkRow } from "theme.slint";
 import { RiButton, RiIcon } from "components.slint";
 import { TtsEngineCard } from "tts_panel.slint";
 
@@ -8,9 +8,9 @@ export component SettingsPage inherits Rectangle {
     in property <[ModelBenchmarkRow]> bench-models: [];
     in property <bool> is-benchmarking: false;
     in property <string> bench-summary: "";
-    in property <bool> whisper-installed: false;
-    in property <string> whisper-status: "";
-    in property <[WhisperBuildRow]> whisper-builds: [];
+    in property <bool> asr-ready: false;
+    in property <bool> asr-vc-missing: false;
+    in property <string> asr-status: "";
     in property <bool> tts-installed: false;
     in property <bool> tts-ready: false;
     in property <bool> tts-vc-missing: false;
@@ -23,7 +23,6 @@ export component SettingsPage inherits Rectangle {
     callback close();
     callback start-bench();
     callback download-model(string);
-    callback download-whisper(string);
     callback open-url(string);
     callback cycle-tts-voice();
     callback download-tts();
@@ -60,7 +59,7 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.text-title;
                 }
                 Text {
-                    text: "配置本地转写引擎、Whisper 语音模型与单词带读";
+                    text: "配置本地 Parakeet-TDT 转写引擎、语音模型与单词带读";
                     font-size: 12px;
                     color: Theme.text-muted;
                 }
@@ -146,67 +145,32 @@ export component SettingsPage inherits Rectangle {
                     spacing: 14px;
 
                     Rectangle {
-                        background: root.whisper-installed ? Theme.success-soft : Theme.warning-soft;
+                        background: (root.asr-ready && !root.asr-vc-missing) ? Theme.success-soft : Theme.warning-soft;
                         border-radius: 10px;
                         border-width: 1px;
-                        border-color: root.whisper-installed ? Theme.success-border : Theme.warning-border;
+                        border-color: (root.asr-ready && !root.asr-vc-missing) ? Theme.success-border : Theme.warning-border;
 
                         VerticalLayout {
                             padding: 16px;
-                            spacing: 12px;
+                            spacing: 10px;
 
                             HorizontalLayout {
                                 spacing: 10px;
                                 cross-axis-alignment: center;
                                 RiIcon {
-                                    icon: root.whisper-installed ? Ri.check : Ri.tools;
+                                    icon: (root.asr-ready && !root.asr-vc-missing) ? Ri.check : Ri.tools;
                                     icon-size: 18px;
-                                    icon-color: root.whisper-installed ? Theme.success-text : Theme.warning;
+                                    icon-color: (root.asr-ready && !root.asr-vc-missing) ? Theme.success-text : Theme.warning;
                                 }
                                 VerticalLayout {
                                     horizontal-stretch: 1;
                                     spacing: 2px;
-                                    Text { text: "whisper-cli 本地转写引擎"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
-                                    Text { text: root.whisper-status; font-size: 12px; color: root.whisper-installed ? Theme.success-text : Theme.warning-text; overflow: elide; }
+                                    Text { text: "Parakeet-TDT 内置转写引擎 (ONNX Runtime)"; font-size: 13px; font-weight: 700; color: Theme.text-title; }
+                                    Text { text: root.asr-status; font-size: 12px; color: (root.asr-ready && !root.asr-vc-missing) ? Theme.success-text : Theme.warning-text; overflow: elide; }
                                 }
-                                if !root.whisper-installed && root.whisper-status == "缺少 VC++ 运行库 (x64) · 需安装 VC_redist.x64" : RiButton {
+                                if root.asr-vc-missing : RiButton {
                                     icon: Ri.download; text: "下载 VC++ 运行库"; btn-height: 28px;
                                     clicked => { root.open-url("https://aka.ms/vs/17/release/vc_redist.x64.exe"); }
-                                }
-                            }
-
-                            for b in root.whisper-builds : Rectangle {
-                                height: 42px;
-                                background: Theme.bg-card;
-                                border-radius: 8px;
-                                border-width: 1px;
-                                border-color: b.installed ? Theme.success-border : Theme.border-light;
-
-                                HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
-                                    Text { text: b.name; font-size: 12px; font-weight: 700; color: Theme.text-main; width: 120px; }
-                                    Text { text: b.desc; font-size: 12px; color: Theme.text-secondary; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                    Text { text: b.size-str; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
-
-                                    if b.installed && !b.downloading : Rectangle {
-                                        width: 78px; height: 26px; border-radius: 6px; background: Theme.success-soft;
-                                        HorizontalLayout {
-                                            alignment: center; spacing: 4px;
-                                            RiIcon { icon: Ri.check; icon-size: 12px; icon-color: Theme.success-text; }
-                                            Text { text: "已就绪"; font-size: 11px; font-weight: 600; color: Theme.success-text; vertical-alignment: center; }
-                                        }
-                                    }
-                                    if b.downloading : Rectangle {
-                                        width: 230px; height: 26px; border-radius: 6px; background: Theme.info-soft;
-                                        HorizontalLayout {
-                                            padding-left: 8px; padding-right: 8px; alignment: center;
-                                            Text { text: b.download-status; font-size: 11px; font-weight: 600; color: Theme.info-text; vertical-alignment: center; overflow: elide; }
-                                        }
-                                    }
-                                    if !b.installed && !b.downloading : RiButton {
-                                        icon: Ri.download; text: "下载"; btn-height: 26px;
-                                        clicked => { root.download-whisper(b.id); }
-                                    }
                                 }
                             }
                         }
@@ -222,7 +186,7 @@ export component SettingsPage inherits Rectangle {
                             RiIcon { icon: Ri.info; icon-size: 16px; icon-color: Theme.primary; }
                             Text {
                                 horizontal-stretch: 1;
-                                text: "转写完全在本地离线运行。拥有 NVIDIA 显卡时建议优先选择 CUDA 加速版本以显著提升转写速度。";
+                                text: "Parakeet-TDT 推理引擎已内置（静态链接 ONNX Runtime，无需下载 CUDA 包或外部 exe）。纯 CPU 下即可达数十倍实时速度且时间戳精准无漂移。请前往「模型与测速」一键下载 INT8 模型。";
                                 font-size: 12px; color: Theme.text-secondary; wrap: word-wrap;
                             }
                         }
@@ -245,11 +209,11 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 12px; alignment: center;
                                 Rectangle {
-                                    width: 72px; height: 30px; border-radius: 7px;
-                                    background: row.spec == "turbo" ? Theme.purple-soft : (row.spec == "small" ? Theme.primary-soft : (row.spec == "base" ? Theme.success-soft : Theme.amber-soft));
+                                    width: 92px; height: 30px; border-radius: 7px;
+                                    background: row.spec == "tdt-v2-int8" ? Theme.primary-soft : Theme.purple-soft;
                                     Text {
                                         text: row.name; font-size: 12px; font-weight: 700;
-                                        color: row.spec == "turbo" ? Theme.purple-text : (row.spec == "small" ? Theme.primary-text : (row.spec == "base" ? Theme.success-text : Theme.amber-text));
+                                        color: row.spec == "tdt-v2-int8" ? Theme.primary-text : Theme.purple-text;
                                         horizontal-alignment: center; vertical-alignment: center;
                                     }
                                 }

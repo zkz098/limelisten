@@ -1,7 +1,7 @@
 import "./assets/remixicon.ttf";
 import {
     Theme, Ri, MediaRow, ChapterRow, WordCell, WordListEntry,
-    WhisperBuildRow, ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow,
+    ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow,
     BatchPairRow, BatchPaperOption
 } from "theme.slint";
 import { RiButton, RiIcon, SubtitleStage } from "components.slint";
@@ -15,7 +15,7 @@ import { BatchPackModal } from "batch_pack_modal.slint";
 import { DictPopup } from "dict_popup.slint";
 
 export {
-    MediaRow, ChapterRow, WordCell, WordListEntry, WhisperBuildRow,
+    MediaRow, ChapterRow, WordCell, WordListEntry,
     ModelBenchmarkRow, QuestionOptionItem, ExerciseQuestionRow,
     BatchPairRow, BatchPaperOption
 }
@@ -70,10 +70,10 @@ export component MainWindow inherits Window {
     in-out property <bool> is-benchmarking: false;
     in-out property <string> bench-summary: "";
 
-    // ---- 转写引擎（whisper-cli） ----
-    in-out property <bool> whisper-installed: false;
-    in-out property <string> whisper-status: "";
-    in-out property <[WhisperBuildRow]> whisper-builds: [];
+    // ---- 内置转写引擎（Parakeet-TDT / ONNX Runtime） ----
+    in-out property <bool> asr-ready: false;
+    in-out property <bool> asr-vc-missing: false;
+    in-out property <string> asr-status: "";
 
     // ---- 单词带读（Phonon 31M 纯 Rust 本地 TTS） ----
     in-out property <bool> word-read-mode: false;
@@ -306,7 +306,6 @@ export component MainWindow inherits Window {
     callback close-bench-modal();
     callback start-bench();
     callback download-model(string);
-    callback download-whisper(string);
 
     callback open-about-modal();
     callback close-about-modal();
@@ -358,9 +357,9 @@ export component MainWindow inherits Window {
                 bench-models: root.bench-models;
                 is-benchmarking: root.is-benchmarking;
                 bench-summary: root.bench-summary;
-                whisper-installed: root.whisper-installed;
-                whisper-status: root.whisper-status;
-                whisper-builds: root.whisper-builds;
+                asr-ready: root.asr-ready;
+                asr-vc-missing: root.asr-vc-missing;
+                asr-status: root.asr-status;
                 tts-installed: root.tts-installed;
                 tts-ready: root.tts-ready;
                 tts-vc-missing: root.tts-vc-missing;
@@ -372,7 +371,6 @@ export component MainWindow inherits Window {
                 close => { root.close-bench-modal(); }
                 start-bench => { root.start-bench(); }
                 download-model(s) => { root.download-model(s); }
-                download-whisper(id) => { root.download-whisper(id); }
                 open-url(u) => { root.open-url(u); }
                 cycle-tts-voice => { root.cycle-tts-voice(); }
                 download-tts => { root.download-tts(); }

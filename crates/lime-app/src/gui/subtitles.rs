@@ -186,14 +186,15 @@ pub(super) fn handle_transcribe_click(ui: &MainWindow, st: &mut GuiState, tx: &S
         ui.set_status("请先切分音频".into());
         return;
     };
-    if paths::find_whisper_exe().is_none() {
-        ui.set_status("请先下载 whisper-cli 转写引擎".into());
+    if let Err(msg) = lime_asr::check_vc_redist_x64() {
+        ui.set_status(format!("{msg}，请在系统设置中安装").into());
+        super::bench::refresh_asr_engine_ui(ui);
         ui.set_settings_tab(0);
         ui.set_show_bench_modal(true);
         return;
     }
     if paths::default_model().is_none() {
-        ui.set_status("请先下载 Whisper 语音模型".into());
+        ui.set_status("请先下载 Parakeet-TDT 语音模型".into());
         ui.set_settings_tab(1);
         ui.set_show_bench_modal(true);
         return;

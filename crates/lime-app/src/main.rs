@@ -5,11 +5,8 @@
 //! 无界面模式（自动化验收用）：
 //!   limelisten --analyze  <音频>              切分报告（静音结构 + 叮咚 + 两级章节）
 //!   limelisten --assert   <音频>...           P0 自动断言（exit 0 = 全绿）
-//!   limelisten --transcribe <音频> \[句数\]     只跑 ASR 链路并打印吸附前后对比
-//!   limelisten --playtest <音频>              播放引擎自测（真实开卡）
-//!   limelisten --chapters <音频>              打印本地库里的两级章节树（核对章节顺序）
-//!   limelisten <音频>                         直接打开该文件启动界面
-//!   limelisten --tools                        打印 whisper/模型定位结果
+//!   limelisten --transcribe <音频> \[句数\]     只跑 Parakeet-TDT ASR 链路
+//!   limelisten --tools                        打印转写引擎/模型定位结果
 //!
 //! 默认（无参数）：启动 Slint 图形界面。
 
@@ -185,16 +182,16 @@ fn main() -> anyhow::Result<()> {
                  无参数：启动界面\n\
                  --analyze <音频>            切分报告\n\
                  --assert <音频>...          P0 自动断言（exit 0 = 全绿）\n\
-                 --transcribe <音频> [句数]  只跑 ASR 链路\n\
+                 --transcribe <音频> [句数]  只跑 Parakeet-TDT ASR 链路\n\
                  --limed <音频>              预切分与转译并打包为同名 .limed 缓存\n\
                  --show-limed <limed文件>    查看 .limed 缓存内容\n\
                  --pack <音频...> [--out 输出] 打包单轨或多轨合集便携课程包 (.limepack)\n\
                  --show-pack <课包>          查看 .limepack 课程包内容\n\
                  --build-limeword <输入> <输出.limeword> [音色]  预推理生成离线带读词库\n\
                  --chapters <音频>           打印本地库两级章节树（核对章节顺序）\n\
-                 --bench [音频]              Whisper 转写性能测速 (3:1 标准与防卡死熔断)\n\
+                 --bench [音频]              Parakeet-TDT 转写性能测速 (3:1 标准)\n\
                  --playtest <音频>           播放引擎自测\n\
-                 --tools                     打印 whisper/模型定位\n\
+                 --tools                     打印转写引擎/模型定位\n\
                  <音频|limed|limepack>      直接启动界面并载入该文件"
             );
             Ok(())

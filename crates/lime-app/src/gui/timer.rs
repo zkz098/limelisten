@@ -1,6 +1,6 @@
 //! UI 定时器、后台消息分发与脏值检查进度同步。
 
-use super::bench::{finish_whisper_download, refresh_bench_models_ui, refresh_whisper_ui};
+use super::bench::refresh_bench_models_ui;
 use super::chapters::{hidden_rows, queue_bump_stat, queue_progress, step_visible};
 use super::exercises::{finish_exercise_import, handle_pdf_event, update_exercise_sync};
 use super::loader::{
@@ -210,18 +210,6 @@ fn dispatch_msg(
             if success {
                 ui.set_bench_summary("模型下载完成".into());
             }
-        }
-        Msg::WhisperDownloadProgress {
-            id,
-            progress,
-            status_text,
-        } => {
-            let mut st = state.borrow_mut();
-            st.whisper_downloading = Some((id, progress, status_text));
-            refresh_whisper_ui(ui, &mut st);
-        }
-        Msg::WhisperDownloadDone { success, msg, .. } => {
-            finish_whisper_download(ui, &mut state.borrow_mut(), success, msg)
         }
         Msg::FolderScanned(files) => {
             handle_folder_scanned(files, ui, state, store, tx, last_sentence);

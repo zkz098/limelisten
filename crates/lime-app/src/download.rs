@@ -82,50 +82,6 @@ pub fn curl_download(
     }
 }
 
-/// 用内置 `zip` crate 解压 Whisper 运行包（提取 `whisper-cli.exe` 与 `*.dll`），
-/// 避免依赖系统 `tar.exe`（兼容老版 Windows 与 Linux）。
-pub fn extract_whisper_zip(zip_path: &Path, dest: &Path) -> (bool, String) {
-    let file = match std::fs::File::open(zip_path) {
-        Ok(f) => f,
-        Err(e) => return (false, format!("打开压缩包失败: {e}")),
-    };
-    let mut archive = match zip::ZipArchive::new(file) {
-        Ok(a) => a,
-        Err(e) => return (false, format!("解析 zip 失败: {e}")),
-    };
-    for i in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(i) else {
-            continue;
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
-        let lower = rel
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let wanted = lower == "release/whisper-cli.exe" || lower.ends_with(".dll");
-        if !wanted {
-            continue;
-        }
-        let out_path = dest.join(&rel);
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut out_file = match std::fs::File::create(&out_path) {
-            Ok(f) => f,
-            Err(e) => return (false, format!("创建文件失败: {e}")),
-        };
-        if let Err(e) = std::io::copy(&mut entry, &mut out_file) {
-            return (false, format!("解压写入失败: {e}"));
-        }
-    }
-    (true, String::new())
-}
-
 /// 原子写入文件：先写入同目录临时文件并落盘，再重命名覆盖目标路径，避免中断留下半成品。
 pub fn write_bytes_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
@@ -153,25 +109,6 @@ pub fn write_bytes_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
         return Err(format!("提交目标文件失败: {e}"));
     }
     Ok(())
-}
-
-/// 检查指定 Whisper 运行目录是否已完整解压 `whisper-cli.exe` 与依赖 DLL。
-pub fn whisper_runtime_complete(id: &str) -> bool {
-    let release = crate::paths::whisper_dir().join(id).join("Release");
-    if !release.join("whisper-cli.exe").is_file() {
-        return false;
-    }
-    std::fs::read_dir(&release)
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("dll"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]
