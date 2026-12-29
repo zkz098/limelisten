@@ -38,7 +38,7 @@ jobs:
           fi
           echo "VERSION=$TAG" >> $GITHUB_OUTPUT
 
-      # 使用 xtask 打包并注入 target-cpu=x86-64-v3 与 target-feature=+crt-static
+      # 使用 xtask 构建并组装 Windows 便携包（采用默认动态 CRT 以兼容预编译 ONNX Runtime）
       - name: Build & Assemble Portable via xtask
         shell: bash
         run: cargo xtask dist --version "${{ steps.get_version.outputs.VERSION }}"

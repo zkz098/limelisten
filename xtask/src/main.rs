@@ -12,26 +12,23 @@ fn print_help() {
 
 常用命令:
     cargo xtask                   等价于 cargo build
-    cargo xtask build [--release] 构建项目（release 模式自动注入 target-cpu 与静态 CRT）
+    cargo xtask build [--release] 构建项目（release 模式按需注入 target-cpu）
     cargo xtask dist [--version <VER>] 构建并组装绿色便携发布包（打包至 target/dist/）
     cargo xtask run [--release]   构建并运行应用
     cargo xtask test [--release]  执行测试套件
     cargo xtask check             检查代码与类型
 
 Release 专属优化:
-    当指定 --release 或执行 dist 时，xtask 会自动注入编译参数：
-      - Windows 平台：-C target-feature=+crt-static（静态链接 C/C++ CRT，便携运行）
+    当指定 --release 或执行 dist 时：
+      - Windows 平台：使用默认动态 CRT（/MD），以兼容预编译 ONNX Runtime（ort-sys）
       - 兼容通用 x86-64 CPU（默认不强制 AVX2 / x86-64-v3，确保低功耗一体机可直接运行）
       - 可选设置 LIMELISTEN_TARGET_CPU=x86-64-v3 开启特定指令集优化
 "#
     );
 }
 
-fn apply_release_rustflags(cmd: &mut Command, is_windows: bool, label: &str) {
+fn apply_release_rustflags(cmd: &mut Command, label: &str) {
     let mut flags: Vec<String> = Vec::new();
-    if is_windows {
-        flags.push("-C target-feature=+crt-static".to_string());
-    }
     if let Ok(cpu) = env::var("LIMELISTEN_TARGET_CPU") {
         let cpu = cpu.trim();
         if !cpu.is_empty() {
@@ -50,6 +47,27 @@ fn apply_release_rustflags(cmd: &mut Command, is_windows: bool, label: &str) {
     if !rustflags.is_empty() {
         eprintln!("== {label} (release 专属参数): RUSTFLAGS={rustflags}");
         cmd.env("RUSTFLAGS", &rustflags);
+    }
+}
+
+fn copy_runtime_dlls(release_dir: &Path, pkg_dir: &Path) {
+    let Ok(entries) = fs::read_dir(release_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_dll = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+        if is_dll {
+            if let Some(file_name) = path.file_name() {
+                fs::copy(&path, pkg_dir.join(file_name)).expect("复制运行时 DLL 失败");
+            }
+        }
     }
 }
 
@@ -89,7 +107,7 @@ fn package_dist(raw_args: &[String]) {
         "limelisten",
     ]);
 
-    apply_release_rustflags(&mut cmd, cfg!(target_os = "windows"), "xtask dist");
+    apply_release_rustflags(&mut cmd, "xtask dist");
 
     let status = cmd.status().expect("无法执行 cargo build");
     if !status.success() {
@@ -108,12 +126,17 @@ fn package_dist(raw_args: &[String]) {
     } else {
         "limelisten"
     };
-    let src_bin = Path::new("target").join("release").join(bin_name);
+    let release_dir = Path::new("target").join("release");
+    let src_bin = release_dir.join(bin_name);
     if !src_bin.is_file() {
         eprintln!("== xtask dist: 未找到目标文件 {}", src_bin.display());
         exit(1);
     }
     fs::copy(&src_bin, pkg_dir.join(bin_name)).expect("复制可执行文件失败");
+
+    if cfg!(target_os = "windows") {
+        copy_runtime_dlls(&release_dir, &pkg_dir);
+    }
 
     if Path::new("LICENSE").is_file() {
         let _ = fs::copy("LICENSE", pkg_dir.join("LICENSE"));
@@ -180,9 +203,7 @@ fn main() {
     cmd.args(&cargo_args);
 
     if is_release {
-        let is_windows =
-            cfg!(target_os = "windows") || cargo_args.iter().any(|a| a.contains("windows"));
-        apply_release_rustflags(&mut cmd, is_windows, "xtask");
+        apply_release_rustflags(&mut cmd, "xtask");
     }
 
     match cmd.status() {
